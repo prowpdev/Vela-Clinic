@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { bookAppointment } from '../services/clinicService';
-import type { Appointment, Clinic, Doctor, Patient, ScheduleBlock } from '../types/clinic';
+import type { BookedSlot, Clinic, Doctor, Patient, ScheduleBlock } from '../types/clinic';
 import {
   computeDoctorSlotsForDate,
   formatDateOption,
@@ -25,10 +25,12 @@ interface AppointmentWizardProps {
   clinics: Clinic[];
   doctors: Doctor[];
   patients: Patient[];
-  appointments: Appointment[];
+  bookedSlots: BookedSlot[];
   scheduleBlocks: ScheduleBlock[];
   preselectedPatient: Patient | null;
+  defaultCustomerPatient?: Patient | null;
   preselectedDoctorId: string | null;
+  isAdmin?: boolean;
   seeding?: boolean;
   onSeedStarterClinic?: () => void;
   onClearPreselection: () => void;
@@ -51,10 +53,12 @@ export function AppointmentWizard({
   clinics,
   doctors,
   patients,
-  appointments,
+  bookedSlots,
   scheduleBlocks,
   preselectedPatient,
+  defaultCustomerPatient = null,
   preselectedDoctorId,
+  isAdmin = false,
   seeding,
   onSeedStarterClinic,
   onClearPreselection,
@@ -97,12 +101,23 @@ export function AppointmentWizard({
     if (preselectedPatient) {
       setLinkedPatientId(preselectedPatient.id);
       setBookedByName(preselectedPatient.fullName);
-      setPhone(preselectedPatient.phone);
+      setPhone(preselectedPatient.phone === 'Not provided' ? '' : preselectedPatient.phone);
       setIsAnotherPerson(false);
       setPatientFullName('');
       setStep(1);
     }
   }, [preselectedPatient]);
+
+  // Pre-fill customer name & phone softly without altering step
+  useEffect(() => {
+    if (!isAdmin && defaultCustomerPatient && !preselectedPatient && !bookedByName) {
+      setLinkedPatientId(defaultCustomerPatient.id);
+      setBookedByName(defaultCustomerPatient.fullName);
+      if (defaultCustomerPatient.phone && defaultCustomerPatient.phone !== 'Not provided') {
+        setPhone(defaultCustomerPatient.phone);
+      }
+    }
+  }, [isAdmin, defaultCustomerPatient, preselectedPatient, bookedByName]);
 
   // Apply preselected doctor from Doctor Schedules view
   useEffect(() => {
@@ -219,10 +234,10 @@ export function AppointmentWizard({
       computeDoctorSlotsForDate(
         selectedDoctor,
         selectedIsoDate,
-        appointments,
+        bookedSlots,
         scheduleBlocks,
       ),
-    [selectedDoctor, selectedIsoDate, appointments, scheduleBlocks],
+    [selectedDoctor, selectedIsoDate, bookedSlots, scheduleBlocks],
   );
 
   // Ensure a valid working date is pre-focused when entering Step 2
@@ -231,13 +246,13 @@ export function AppointmentWizard({
     const currentSlots = computeDoctorSlotsForDate(
       docObj,
       selectedIsoDate,
-      appointments,
+      bookedSlots,
       scheduleBlocks,
     );
     if (currentSlots.some((s) => s.available)) return;
 
     const firstAvailableIdx = upcomingDates.findIndex((d) =>
-      computeDoctorSlotsForDate(docObj, d.isoDate, appointments, scheduleBlocks).some(
+      computeDoctorSlotsForDate(docObj, d.isoDate, bookedSlots, scheduleBlocks).some(
         (s) => s.available,
       ),
     );
@@ -295,7 +310,7 @@ export function AppointmentWizard({
     const p = patients.find((item) => item.id === patientId);
     if (p) {
       setBookedByName(p.fullName);
-      setPhone(p.phone);
+      setPhone(p.phone === 'Not provided' ? '' : p.phone);
       setIsAnotherPerson(false);
       setPatientFullName('');
     }
@@ -331,7 +346,7 @@ export function AppointmentWizard({
     const liveSlots = computeDoctorSlotsForDate(
       selectedDoctor,
       selectedIsoDate,
-      appointments,
+      bookedSlots,
       scheduleBlocks,
     );
     const chosenSlot = liveSlots.find((s) => s.time === selectedTime);
@@ -505,8 +520,10 @@ export function AppointmentWizard({
                     </p>
                     <p className="text-xs text-slate-500 mt-1.5 mb-4">
                       {uid
-                        ? 'Load starter clinic branches, doctors, and patient records from the workspace bar above, or add doctors in Doctor Schedules.'
-                        : 'Once signed in, you can book appointments, manage doctor shifts, and inspect patient records.'}
+                        ? isAdmin
+                          ? 'Load starter clinic branches, doctors, and patient records from the workspace bar above, or add doctors in Doctor Schedules.'
+                          : 'The clinic has not published active specialists yet. Please check back shortly.'
+                        : 'Once signed in with Google, you can book appointments, view your bookings, and manage your profile.'}
                     </p>
                     {!uid ? (
                       <button
@@ -517,6 +534,7 @@ export function AppointmentWizard({
                         Sign In with Google
                       </button>
                     ) : (
+                      isAdmin &&
                       onSeedStarterClinic && (
                         <button
                           type="button"
@@ -695,7 +713,7 @@ export function AppointmentWizard({
                   const daySlots = computeDoctorSlotsForDate(
                     selectedDoctor,
                     d.isoDate,
-                    appointments,
+                    bookedSlots,
                     scheduleBlocks,
                   );
                   const hasOpen = daySlots.some((s) => s.available);

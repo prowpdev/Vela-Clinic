@@ -21,6 +21,7 @@ import {
   SLOT_DURATIONS,
   WEEKDAYS,
   type Appointment,
+  type BookedSlot,
   type Clinic,
   type Doctor,
   type ScheduleBlock,
@@ -38,6 +39,7 @@ interface DoctorSchedulesViewProps {
   clinics: Clinic[];
   doctors: Doctor[];
   appointments: Appointment[];
+  bookedSlots: BookedSlot[];
   scheduleBlocks: ScheduleBlock[];
   onBookWithDoctor: (doctorId: string) => void;
   onRequireSignIn: () => void;
@@ -48,6 +50,7 @@ export function DoctorSchedulesView({
   clinics,
   doctors,
   appointments,
+  bookedSlots,
   scheduleBlocks,
   onBookWithDoctor,
   onRequireSignIn,
@@ -145,10 +148,10 @@ export function DoctorSchedulesView({
       computeDoctorSlotsForDate(
         selectedDoctor,
         inspectDate,
-        appointments,
+        bookedSlots,
         scheduleBlocks,
       ),
-    [selectedDoctor, inspectDate, appointments, scheduleBlocks],
+    [selectedDoctor, inspectDate, bookedSlots, scheduleBlocks],
   );
 
   const allDayBlock = useMemo(
@@ -625,7 +628,10 @@ export function DoctorSchedulesView({
                 ) : (
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     {daySlots.map((slot) => {
-                      if (slot.status === 'booked' && slot.appointment) {
+                      if (slot.status === 'booked' && slot.bookedSlot) {
+                        const matchedAppt = appointments.find(
+                          (a) => a.id === slot.bookedSlot?.appointmentId,
+                        );
                         return (
                           <div
                             key={slot.time}
@@ -636,7 +642,7 @@ export function DoctorSchedulesView({
                               <span>Booked</span>
                             </div>
                             <p className="text-xs text-[#0B1F51]/80 truncate mt-0.5">
-                              {slot.appointment.patientName}
+                              {matchedAppt?.patientName || 'Reserved'}
                             </p>
                           </div>
                         );

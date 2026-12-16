@@ -17,6 +17,7 @@ import {
   APPOINTMENT_STATUS_LABELS,
   type Appointment,
   type AppointmentStatus,
+  type BookedSlot,
   type Clinic,
   type Doctor,
   type ScheduleBlock,
@@ -30,6 +31,7 @@ import {
 interface AppointmentsQueueViewProps {
   uid: string | null;
   appointments: Appointment[];
+  bookedSlots: BookedSlot[];
   doctors: Doctor[];
   clinics: Clinic[];
   scheduleBlocks: ScheduleBlock[];
@@ -48,6 +50,7 @@ const STATUS_STYLE: Record<AppointmentStatus, string> = {
 export function AppointmentsQueueView({
   uid,
   appointments,
+  bookedSlots,
   doctors,
   clinics,
   scheduleBlocks,
@@ -106,16 +109,16 @@ export function AppointmentsQueueView({
     return computeDoctorSlotsForDate(
       rescheduleDoctor,
       rescheduleDate,
-      appointments.filter((a) => a.id !== rescheduleTarget?.id),
+      bookedSlots.filter((s) => s.appointmentId !== rescheduleTarget?.id),
       scheduleBlocks,
     );
-  }, [rescheduleDoctor, rescheduleDate, appointments, scheduleBlocks, rescheduleTarget]);
+  }, [rescheduleDoctor, rescheduleDate, bookedSlots, scheduleBlocks, rescheduleTarget]);
 
   const handleStatusChange = async (appt: Appointment, nextStatus: AppointmentStatus) => {
     if (!uid) return onRequireSignIn();
     setUpdatingId(appt.id);
     try {
-      await updateAppointmentStatus(appt.id, nextStatus, appt.roomNumber, appt.commentary);
+      await updateAppointmentStatus(appt, nextStatus, appt.roomNumber, appt.commentary, true);
     } finally {
       setUpdatingId(null);
     }
@@ -130,7 +133,7 @@ export function AppointmentsQueueView({
 
     setSavingReschedule(true);
     try {
-      await rescheduleAppointment(rescheduleTarget.id, {
+      await rescheduleAppointment(rescheduleTarget, {
         date: rescheduleDate,
         time: rescheduleTime,
         doctor: rescheduleDoctor,

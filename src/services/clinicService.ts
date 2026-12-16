@@ -17,6 +17,8 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   FIELD_LIMITS,
+  type AdminRecord,
+  type AdminToken,
   type Appointment,
   type AppointmentStatus,
   type BloodType,
@@ -27,30 +29,287 @@ import {
   type PatientVisit,
   type Weekday,
 } from '../types/clinic';
-import { formatIsoDate, generateMrn, generateRecordNumber } from '../utils/schedule';
+import {
+  buildSlotKey,
+  formatIsoDate,
+  generateAdminTokenCode,
+  generateMrn,
+  generateRecordNumber,
+} from '../utils/schedule';
+
+export const DEVELOPER_EMAIL = 'jhomignacio08@gmail.com';
 
 function clamp(value: string, max: number, fallback = ''): string {
   const clean = (value ?? fallback).trim();
   return clean.slice(0, max);
 }
 
-export async function ensureUserProfile(user: User): Promise<void> {
-  const path = `users/${user.uid}`;
+export async function ensureCustomerAccount(user: User): Promise<void> {
+  const userPath = `users/${user.uid}`;
   try {
-    const ref = doc(db, 'users', user.uid);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
+    const userRef = doc(db, 'users', user.uid);
+    const userSnap = await getDoc(userRef);
+    if (!userSnap.exists()) {
+      await setDoc(userRef, {
         uid: user.uid,
-        displayName: clamp(user.displayName || user.email?.split('@')[0] || 'Clinic Staff', FIELD_LIMITS.nameMax),
-        email: clamp(user.email || 'staff@velaclinic.local', 200),
-        role: 'staff',
+        displayName: clamp(
+          user.displayName || user.email?.split('@')[0] || 'Clinic Patient',
+          FIELD_LIMITS.nameMax,
+        ),
+        email: clamp(user.email || 'patient@velaclinic.local', 200),
+        role: 'customer',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const patientRef = doc(db, 'patients', user.uid);
+    const patientSnap = await getDoc(patientRef);
+    if (!patientSnap.exists()) {
+      await setDoc(patientRef, {
+        ownerId: user.uid,
+        customerUid: user.uid,
+        mrn: generateMrn(),
+        fullName: clamp(
+          user.displayName || user.email?.split('@')[0] || 'Clinic Customer',
+          FIELD_LIMITS.nameMax,
+        ),
+        phone: 'Not provided',
+        email: clamp(user.email || '', 200),
+        dateOfBirth: '',
+        gender: 'Unspecified',
+        bloodType: 'Unknown',
+        allergies: 'None reported',
+        chronicConditions: 'None reported',
+        emergencyContact: '',
+        address: '',
+        notes: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
+    handleFirestoreError(err, OperationType.WRITE, userPath);
+  }
+}
+
+export async function checkUserAdminStatus(
+  user: User,
+): Promise<{ isAdmin: boolean; adminRecord: AdminRecord | null }> {
+  const path = `admins/${user.uid}`;
+  try {
+    const adminRef = doc(db, 'admins', user.uid);
+    const snap = await getDoc(adminRef);
+    if (snap.exists()) {
+      return {
+        isAdmin: true,
+        adminRecord: snap.data() as AdminRecord,
+      };
+    }
+
+    if (user.email === DEVELOPER_EMAIL && user.emailVerified) {
+      const batch = writeBatch(db);
+      const record = {
+        uid: user.uid,
+        email: user.email,
+        displayName: clamp(user.displayName || 'Developer Admin', FIELD_LIMITS.nameMax),
+        tokenId: 'DEVELOPER_BOOTSTRAP',
+        createdAt: serverTimestamp(),
+      };
+      batch.set(adminRef, record);
+
+      const userRef = doc(db, 'users', user.uid);
+      const userSnap = await getDoc(userRef);
+      if (userSnap.exists()) {
+        batch.update(userRef, {
+          displayName: clamp(user.displayName || 'Developer Admin', FIELD_LIMITS.nameMax),
+          role: 'admin',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(userRef, {
+          uid: user.uid,
+          displayName: clamp(user.displayName || 'Developer Admin', FIELD_LIMITS.nameMax),
+          email: user.email,
+          role: 'admin',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      return {
+        isAdmin: true,
+        adminRecord: {
+          uid: user.uid,
+          email: user.email,
+          displayName: record.displayName,
+          tokenId: 'DEVELOPER_BOOTSTRAP',
+        },
+      };
+    }
+
+    return { isAdmin: false, adminRecord: null };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function verifyAdminToken(
+  rawToken: string,
+): Promise<{ valid: boolean; token?: AdminToken; reason?: string }> {
+  const code = rawToken.trim().toUpperCase();
+  if (!/^[a-zA-Z0-9_\-]{8,64}$/.test(code)) {
+    return {
+      valid: false,
+      reason: 'Enter a valid developer token (letters, numbers, and hyphens, at least 8 characters).',
+    };
+  }
+
+  const path = `adminTokens/${code}`;
+  try {
+    const snap = await getDoc(doc(db, 'adminTokens', code));
+    if (!snap.exists()) {
+      return {
+        valid: false,
+        reason: 'Token not found. Please request an admin registration token from the developer.',
+      };
+    }
+    const data = snap.data() as Omit<AdminToken, 'id'>;
+    if (!data.active) {
+      return {
+        valid: false,
+        reason: 'This token has been deactivated by the developer.',
+      };
+    }
+    if (data.inUse) {
+      return {
+        valid: false,
+        reason: 'This token is already in use by another registered admin.',
+      };
+    }
+    return {
+      valid: true,
+      token: { id: snap.id, ...data },
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function registerAdminWithToken(
+  user: User,
+  rawToken: string,
+): Promise<AdminRecord> {
+  const code = rawToken.trim().toUpperCase();
+  const verification = await verifyAdminToken(code);
+  if (!verification.valid || !verification.token) {
+    throw new Error(verification.reason || 'Invalid registration token.');
+  }
+
+  const tokenRef = doc(db, 'adminTokens', code);
+  const adminRef = doc(db, 'admins', user.uid);
+  const userRef = doc(db, 'users', user.uid);
+  const displayName = clamp(
+    user.displayName || user.email?.split('@')[0] || 'Clinic Admin',
+    FIELD_LIMITS.nameMax,
+  );
+  const email = clamp(user.email || '', 200);
+
+  try {
+    const existingUserSnap = await getDoc(userRef);
+    const batch = writeBatch(db);
+
+    batch.update(tokenRef, {
+      inUse: true,
+      usedByUid: user.uid,
+      usedAt: serverTimestamp(),
+    });
+
+    batch.set(adminRef, {
+      uid: user.uid,
+      email,
+      displayName,
+      tokenId: code,
+      createdAt: serverTimestamp(),
+    });
+
+    if (existingUserSnap.exists()) {
+      batch.update(userRef, {
+        displayName,
+        role: 'admin',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(userRef, {
+        uid: user.uid,
+        displayName,
+        email,
+        role: 'admin',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return {
+      uid: user.uid,
+      email,
+      displayName,
+      tokenId: code,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `admins/${user.uid}`);
+  }
+}
+
+export async function createAdminToken(
+  adminUid: string,
+  label: string,
+  customCode?: string,
+): Promise<string> {
+  const code = (customCode?.trim() || generateAdminTokenCode()).toUpperCase();
+  if (!/^[a-zA-Z0-9_\-]{8,64}$/.test(code)) {
+    throw new Error('Token code must be 8–64 alphanumeric/hyphen characters.');
+  }
+  const ref = doc(db, 'adminTokens', code);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      throw new Error('A token with this code already exists.');
+    }
+    await setDoc(ref, {
+      tokenCode: code,
+      label: clamp(label || 'Clinic Admin Invite', FIELD_LIMITS.tokenLabelMax),
+      active: true,
+      inUse: false,
+      usedByUid: '',
+      createdByUid: adminUid,
+      createdAt: serverTimestamp(),
+    });
+    return code;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `adminTokens/${code}`);
+  }
+}
+
+export async function setAdminTokenActive(
+  tokenId: string,
+  active: boolean,
+): Promise<void> {
+  const path = `adminTokens/${tokenId}`;
+  try {
+    await updateDoc(doc(db, 'adminTokens', tokenId), { active });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAdminToken(tokenId: string): Promise<void> {
+  const path = `adminTokens/${tokenId}`;
+  try {
+    await deleteDoc(doc(db, 'adminTokens', tokenId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 
@@ -68,6 +327,7 @@ export async function createClinic(
   try {
     await setDoc(ref, {
       ownerId: uid,
+      isPublicCatalog: true,
       name: clamp(input.name, FIELD_LIMITS.nameMax),
       address: clamp(input.address, FIELD_LIMITS.addressMax),
       city: clamp(input.city, FIELD_LIMITS.cityMax),
@@ -202,6 +462,7 @@ export async function deleteScheduleBlock(blockId: string): Promise<void> {
 export async function createPatient(
   uid: string,
   input: {
+    customerUid?: string;
     fullName: string;
     phone: string;
     email?: string;
@@ -220,6 +481,7 @@ export async function createPatient(
   try {
     await setDoc(ref, {
       ownerId: uid,
+      customerUid: input.customerUid || uid,
       mrn,
       fullName: clamp(input.fullName, FIELD_LIMITS.nameMax),
       phone: clamp(input.phone, FIELD_LIMITS.phoneMax),
@@ -254,12 +516,13 @@ export async function updatePatient(
     chronicConditions: string;
     emergencyContact: string;
     address: string;
-    notes: string;
+    notes?: string;
   },
+  isAdminMode = true,
 ): Promise<void> {
   const path = `patients/${patientId}`;
   try {
-    await updateDoc(doc(db, 'patients', patientId), {
+    const payload: Record<string, unknown> = {
       fullName: clamp(input.fullName, FIELD_LIMITS.nameMax),
       phone: clamp(input.phone, FIELD_LIMITS.phoneMax),
       email: clamp(input.email, 200),
@@ -270,26 +533,31 @@ export async function updatePatient(
       chronicConditions: clamp(input.chronicConditions, FIELD_LIMITS.chronicMax),
       emergencyContact: clamp(input.emergencyContact, FIELD_LIMITS.emergencyMax),
       address: clamp(input.address, FIELD_LIMITS.addressMax),
-      notes: clamp(input.notes, FIELD_LIMITS.notesMax),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (isAdminMode && input.notes !== undefined) {
+      payload.notes = clamp(input.notes, FIELD_LIMITS.notesMax);
+    }
+    await updateDoc(doc(db, 'patients', patientId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
 export async function loadPatientVisits(
-  uid: string,
   patientId: string,
+  customerUidFilter?: string,
 ): Promise<PatientVisit[]> {
   const path = `patients/${patientId}/visits`;
   try {
-    const q = query(
-      collection(db, 'patients', patientId, 'visits'),
-      where('ownerId', '==', uid),
-      orderBy('visitDate', 'desc'),
-      limit(30),
-    );
+    const constraints = customerUidFilter
+      ? [
+          where('customerUid', '==', customerUidFilter),
+          orderBy('visitDate', 'desc'),
+          limit(30),
+        ]
+      : [orderBy('visitDate', 'desc'), limit(30)];
+    const q = query(collection(db, 'patients', patientId, 'visits'), ...constraints);
     const snap = await getDocs(q);
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PatientVisit, 'id'>) }));
   } catch (err) {
@@ -298,8 +566,8 @@ export async function loadPatientVisits(
 }
 
 export async function addPatientVisit(
-  uid: string,
-  patientId: string,
+  adminUid: string,
+  patient: Patient,
   input: {
     appointmentId?: string;
     doctorId: string;
@@ -312,11 +580,12 @@ export async function addPatientVisit(
     followUpNotes: string;
   },
 ): Promise<string> {
-  const ref = doc(collection(db, 'patients', patientId, 'visits'));
+  const ref = doc(collection(db, 'patients', patient.id, 'visits'));
   try {
     await setDoc(ref, {
-      ownerId: uid,
-      patientId,
+      ownerId: adminUid,
+      customerUid: patient.customerUid || patient.ownerId,
+      patientId: patient.id,
       appointmentId: clamp(input.appointmentId || '', 128),
       doctorId: input.doctorId,
       doctorName: clamp(input.doctorName, FIELD_LIMITS.nameMax),
@@ -330,7 +599,7 @@ export async function addPatientVisit(
     });
     return ref.id;
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `patients/${patientId}/visits/${ref.id}`);
+    handleFirestoreError(err, OperationType.CREATE, `patients/${patient.id}/visits/${ref.id}`);
   }
 }
 
@@ -353,9 +622,11 @@ export async function bookAppointment(
   },
 ): Promise<{ appointmentId: string; recordNumber: string; patientId: string }> {
   let patientId = params.existingPatient?.id || '';
+  const customerUid = params.existingPatient?.customerUid || uid;
 
   if (!patientId) {
     const created = await createPatient(uid, {
+      customerUid: uid,
       fullName: params.patientName,
       phone: params.phone,
       dateOfBirth: params.patientDob || '',
@@ -365,11 +636,18 @@ export async function bookAppointment(
   }
 
   const apptRef = doc(collection(db, 'appointments'));
+  const slotKey = buildSlotKey(params.doctor.id, params.date, params.time);
+  const slotRef = doc(db, 'bookedSlots', slotKey);
   const recordNumber = generateRecordNumber();
 
   try {
-    await setDoc(apptRef, {
+    const existingSlotSnap = await getDoc(slotRef);
+    const batch = writeBatch(db);
+
+    batch.set(apptRef, {
       ownerId: uid,
+      customerUid,
+      slotKey,
       recordNumber,
       direction: clamp(params.direction, FIELD_LIMITS.directionMax),
       serviceName: clamp(params.serviceName, FIELD_LIMITS.serviceMax),
@@ -392,6 +670,35 @@ export async function bookAppointment(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    if (params.existingPatient && params.existingPatient.phone === 'Not provided') {
+      batch.update(doc(db, 'patients', params.existingPatient.id), {
+        phone: clamp(params.phone, FIELD_LIMITS.phoneMax),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (existingSlotSnap.exists()) {
+      batch.update(slotRef, {
+        status: 'booked',
+        appointmentId: apptRef.id,
+        customerUid,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(slotRef, {
+        doctorId: params.doctor.id,
+        date: params.date,
+        time: params.time,
+        status: 'booked',
+        customerUid,
+        appointmentId: apptRef.id,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
     return { appointmentId: apptRef.id, recordNumber, patientId };
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `appointments/${apptRef.id}`);
@@ -399,26 +706,49 @@ export async function bookAppointment(
 }
 
 export async function updateAppointmentStatus(
-  appointmentId: string,
+  appointment: Appointment,
   status: AppointmentStatus,
   roomNumber: string,
   commentary: string,
+  isAdminMode = true,
 ): Promise<void> {
-  const path = `appointments/${appointmentId}`;
+  const path = `appointments/${appointment.id}`;
   try {
-    await updateDoc(doc(db, 'appointments', appointmentId), {
-      status,
-      roomNumber: clamp(roomNumber, FIELD_LIMITS.roomMax),
-      commentary: clamp(commentary, FIELD_LIMITS.commentaryMax),
-      updatedAt: serverTimestamp(),
-    });
+    const batch = writeBatch(db);
+    if (isAdminMode) {
+      batch.update(doc(db, 'appointments', appointment.id), {
+        status,
+        roomNumber: clamp(roomNumber, FIELD_LIMITS.roomMax),
+        commentary: clamp(commentary, FIELD_LIMITS.commentaryMax),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      // Customer cancelling their own scheduled booking
+      batch.update(doc(db, 'appointments', appointment.id), {
+        status,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (status === 'cancelled' && appointment.slotKey) {
+      const slotRef = doc(db, 'bookedSlots', appointment.slotKey);
+      const slotSnap = await getDoc(slotRef);
+      if (slotSnap.exists()) {
+        batch.update(slotRef, {
+          status: 'cancelled',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
 export async function rescheduleAppointment(
-  appointmentId: string,
+  appointment: Appointment,
   updates: {
     date: string;
     time: string;
@@ -426,9 +756,46 @@ export async function rescheduleAppointment(
     clinic: Clinic;
   },
 ): Promise<void> {
-  const path = `appointments/${appointmentId}`;
+  const path = `appointments/${appointment.id}`;
+  const newSlotKey = buildSlotKey(updates.doctor.id, updates.date, updates.time);
   try {
-    await updateDoc(doc(db, 'appointments', appointmentId), {
+    const newSlotRef = doc(db, 'bookedSlots', newSlotKey);
+    const newSlotSnap = await getDoc(newSlotRef);
+    const batch = writeBatch(db);
+
+    if (appointment.slotKey && appointment.slotKey !== newSlotKey) {
+      const oldSlotRef = doc(db, 'bookedSlots', appointment.slotKey);
+      const oldSlotSnap = await getDoc(oldSlotRef);
+      if (oldSlotSnap.exists()) {
+        batch.update(oldSlotRef, {
+          status: 'cancelled',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    if (newSlotSnap.exists()) {
+      batch.update(newSlotRef, {
+        status: 'booked',
+        appointmentId: appointment.id,
+        customerUid: appointment.customerUid,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(newSlotRef, {
+        doctorId: updates.doctor.id,
+        date: updates.date,
+        time: updates.time,
+        status: 'booked',
+        customerUid: appointment.customerUid,
+        appointmentId: appointment.id,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    batch.update(doc(db, 'appointments', appointment.id), {
+      slotKey: newSlotKey,
       date: updates.date,
       time: updates.time,
       doctorId: updates.doctor.id,
@@ -439,6 +806,8 @@ export async function rescheduleAppointment(
       clinicAddress: clamp(updates.clinic.address, FIELD_LIMITS.addressMax),
       updatedAt: serverTimestamp(),
     });
+
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -447,7 +816,7 @@ export async function rescheduleAppointment(
 export async function seedStarterClinic(uid: string): Promise<void> {
   try {
     const existingCheck = await getDocs(
-      query(collection(db, 'clinics'), where('ownerId', '==', uid), limit(1)),
+      query(collection(db, 'clinics'), limit(1)),
     );
     if (!existingCheck.empty) return;
 
@@ -487,6 +856,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     for (const c of clinicsData) {
       clinicBatch.set(c.ref, {
         ownerId: uid,
+        isPublicCatalog: true,
         name: c.name,
         address: c.address,
         city: c.city,
@@ -498,7 +868,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     }
     await clinicBatch.commit();
 
-    // Batch 2: Doctors & Patients
+    // Batch 2: Doctors & Sample Patients
     const staffBatch = writeBatch(db);
     const d1 = doc(collection(db, 'doctors'));
     const d2 = doc(collection(db, 'doctors'));
@@ -737,6 +1107,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     for (const p of patientsData) {
       staffBatch.set(p.ref, {
         ownerId: uid,
+        customerUid: uid,
         mrn: p.mrn,
         fullName: p.fullName,
         phone: p.phone,
@@ -756,7 +1127,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
 
     await staffBatch.commit();
 
-    // Batch 3: Sample Appointments & Clinical Visit Notes
+    // Batch 3: Sample Appointments, BookedSlots, & Clinical Visit Notes
     const activityBatch = writeBatch(db);
     const today = new Date();
     const todayIso = formatIsoDate(today);
@@ -765,8 +1136,21 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     const tomorrowIso = formatIsoDate(tomorrow);
 
     const a1 = doc(collection(db, 'appointments'));
+    const s1Key = buildSlotKey(d1.id, todayIso, '14:00');
+    activityBatch.set(doc(db, 'bookedSlots', s1Key), {
+      doctorId: d1.id,
+      date: todayIso,
+      time: '14:00',
+      status: 'booked',
+      customerUid: uid,
+      appointmentId: a1.id,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     activityBatch.set(a1, {
       ownerId: uid,
+      customerUid: uid,
+      slotKey: s1Key,
       recordNumber: '16 108 04',
       direction: doctorsData[0].direction,
       serviceName: doctorsData[0].services[0],
@@ -791,8 +1175,21 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     });
 
     const a2 = doc(collection(db, 'appointments'));
+    const s2Key = buildSlotKey(d2.id, todayIso, '10:30');
+    activityBatch.set(doc(db, 'bookedSlots', s2Key), {
+      doctorId: d2.id,
+      date: todayIso,
+      time: '10:30',
+      status: 'booked',
+      customerUid: uid,
+      appointmentId: a2.id,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     activityBatch.set(a2, {
       ownerId: uid,
+      customerUid: uid,
+      slotKey: s2Key,
       recordNumber: '16 108 09',
       direction: doctorsData[1].direction,
       serviceName: doctorsData[1].services[0],
@@ -817,8 +1214,21 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     });
 
     const a3 = doc(collection(db, 'appointments'));
+    const s3Key = buildSlotKey(d3.id, tomorrowIso, '11:00');
+    activityBatch.set(doc(db, 'bookedSlots', s3Key), {
+      doctorId: d3.id,
+      date: tomorrowIso,
+      time: '11:00',
+      status: 'booked',
+      customerUid: uid,
+      appointmentId: a3.id,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
     activityBatch.set(a3, {
       ownerId: uid,
+      customerUid: uid,
+      slotKey: s3Key,
       recordNumber: '16 108 15',
       direction: doctorsData[2].direction,
       serviceName: doctorsData[2].services[0],
@@ -845,6 +1255,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     const v1 = doc(collection(db, 'patients', p1.id, 'visits'));
     activityBatch.set(v1, {
       ownerId: uid,
+      customerUid: uid,
       patientId: p1.id,
       appointmentId: '',
       doctorId: d1.id,
@@ -861,6 +1272,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     const v2 = doc(collection(db, 'patients', p2.id, 'visits'));
     activityBatch.set(v2, {
       ownerId: uid,
+      customerUid: uid,
       patientId: p2.id,
       appointmentId: '',
       doctorId: d2.id,

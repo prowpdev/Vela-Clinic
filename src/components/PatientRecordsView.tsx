@@ -163,7 +163,7 @@ export function PatientRecordsView({
 
     let cancelled = false;
     setLoadingVisits(true);
-    loadPatientVisits(uid, selectedPatient.id)
+    loadPatientVisits(selectedPatient.id)
       .then((res) => {
         if (!cancelled) setVisits(res);
       })
@@ -225,7 +225,7 @@ export function PatientRecordsView({
     if (!docObj || !visitComplaint.trim() || !visitDiagnosis.trim()) return;
     setSavingVisit(true);
     try {
-      await addPatientVisit(uid, selectedPatient.id, {
+      await addPatientVisit(uid, selectedPatient, {
         doctorId: docObj.id,
         doctorName: docObj.fullName,
         visitDate,
@@ -235,7 +235,7 @@ export function PatientRecordsView({
         prescription: visitPrescription,
         followUpNotes: visitFollowUp,
       });
-      const updated = await loadPatientVisits(uid, selectedPatient.id);
+      const updated = await loadPatientVisits(selectedPatient.id);
       setVisits(updated);
       setVisitVitals('');
       setVisitComplaint('');

@@ -1,4 +1,4 @@
-import type { Appointment, Doctor, ScheduleBlock, Weekday } from '../types/clinic';
+import type { BookedSlot, Doctor, ScheduleBlock, Weekday } from '../types/clinic';
 
 export interface DateOption {
   isoDate: string; // YYYY-MM-DD
@@ -11,7 +11,7 @@ export interface TimeSlotStatus {
   time: string; // "9:00" or "14:00"
   available: boolean;
   status: 'available' | 'booked' | 'blocked' | 'break';
-  appointment?: Appointment;
+  bookedSlot?: BookedSlot;
   block?: ScheduleBlock;
 }
 
@@ -94,10 +94,15 @@ export function normalizeTimeKey(timeStr: string): string {
   return formatMinutesToDisplay(mins);
 }
 
+export function buildSlotKey(doctorId: string, isoDate: string, timeStr: string): string {
+  const cleanTime = normalizeTimeKey(timeStr).replace(':', '');
+  return `${doctorId}_${isoDate}_${cleanTime}`;
+}
+
 export function computeDoctorSlotsForDate(
   doctor: Doctor | undefined,
   isoDate: string,
-  appointments: Appointment[],
+  bookedSlots: BookedSlot[],
   scheduleBlocks: ScheduleBlock[],
 ): TimeSlotStatus[] {
   if (!doctor || !doctor.active) return [];
@@ -142,20 +147,20 @@ export function computeDoctorSlotsForDate(
       continue;
     }
 
-    const bookedAppt = appointments.find(
-      (a) =>
-        a.doctorId === doctor.id &&
-        a.date === isoDate &&
-        a.status !== 'cancelled' &&
-        normalizeTimeKey(a.time) === label,
+    const occupied = bookedSlots.find(
+      (s) =>
+        s.doctorId === doctor.id &&
+        s.date === isoDate &&
+        s.status === 'booked' &&
+        normalizeTimeKey(s.time) === label,
     );
 
-    if (bookedAppt) {
+    if (occupied) {
       slots.push({
         time: label,
         available: false,
         status: 'booked',
-        appointment: bookedAppt,
+        bookedSlot: occupied,
       });
       continue;
     }
@@ -197,4 +202,11 @@ export function generateRecordNumber(): string {
 export function generateMrn(): string {
   const num = Math.floor(10000 + Math.random() * 89999);
   return `MRN-${num}`;
+}
+
+export function generateAdminTokenCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const seg = (len: number) =>
+    Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+  return `VELA-ADM-${seg(4)}-${seg(4)}`;
 }

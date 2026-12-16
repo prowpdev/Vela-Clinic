@@ -22,6 +22,8 @@ export const BLOOD_TYPES = [
 ] as const;
 export type BloodType = (typeof BLOOD_TYPES)[number];
 
+export type UserRole = 'customer' | 'admin';
+
 export type AppointmentStatus =
   | 'scheduled'
   | 'checked_in'
@@ -58,11 +60,42 @@ export const FIELD_LIMITS = {
   vitalsMax: 200,
   followUpMax: 500,
   maxServices: 10,
+  tokenLabelMax: 100,
 } as const;
+
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  email: string;
+  role: UserRole;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface AdminToken {
+  id: string;
+  tokenCode: string;
+  label: string;
+  active: boolean;
+  inUse: boolean;
+  usedByUid: string;
+  createdByUid: string;
+  createdAt?: Timestamp;
+  usedAt?: Timestamp;
+}
+
+export interface AdminRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  tokenId: string;
+  createdAt?: Timestamp;
+}
 
 export interface Clinic {
   id: string;
   ownerId: string;
+  isPublicCatalog: boolean;
   name: string;
   address: string;
   city: string;
@@ -105,9 +138,22 @@ export interface ScheduleBlock {
   createdAt?: Timestamp;
 }
 
+export interface BookedSlot {
+  id: string;
+  doctorId: string;
+  date: string;
+  time: string;
+  status: 'booked' | 'cancelled';
+  customerUid: string;
+  appointmentId: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
 export interface Patient {
   id: string;
   ownerId: string;
+  customerUid: string;
   mrn: string;
   fullName: string;
   phone: string;
@@ -127,6 +173,7 @@ export interface Patient {
 export interface PatientVisit {
   id: string;
   ownerId: string;
+  customerUid: string;
   patientId: string;
   appointmentId: string;
   doctorId: string;
@@ -143,6 +190,8 @@ export interface PatientVisit {
 export interface Appointment {
   id: string;
   ownerId: string;
+  customerUid: string;
+  slotKey: string;
   recordNumber: string;
   direction: string;
   serviceName: string;
@@ -166,4 +215,5 @@ export interface Appointment {
   updatedAt?: Timestamp;
 }
 
-export type AppView = 'book' | 'schedules' | 'patients' | 'appointments';
+export type CustomerView = 'book' | 'my-bookings' | 'my-profile';
+export type AdminView = 'appointments' | 'schedules' | 'patients' | 'tokens' | 'book';
