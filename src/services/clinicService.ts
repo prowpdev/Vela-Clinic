@@ -16,8 +16,11 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  DEFAULT_ANNUAL_FEE_USD,
+  DEFAULT_MONTHLY_FEE_USD,
   FIELD_LIMITS,
   type AdminRecord,
+  type AdminRole,
   type AdminToken,
   type Appointment,
   type AppointmentStatus,
@@ -27,6 +30,7 @@ import {
   type Gender,
   type Patient,
   type PatientVisit,
+  type SubscriptionPlan,
   type Weekday,
 } from '../types/clinic';
 import {
@@ -36,6 +40,7 @@ import {
   generateMrn,
   generateRecordNumber,
 } from '../utils/schedule';
+import { addMonthsIso, evaluateClinicSubscription } from '../utils/subscription';
 
 export const DEVELOPER_EMAIL = 'jhomignacio08@gmail.com';
 
@@ -93,27 +98,44 @@ export async function ensureCustomerAccount(user: User): Promise<void> {
   }
 }
 
-export async function checkUserAdminStatus(
-  user: User,
-): Promise<{ isAdmin: boolean; adminRecord: AdminRecord | null }> {
+export async function checkUserAdminStatus(user: User): Promise<{
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  adminRecord: AdminRecord | null;
+}> {
   const path = `admins/${user.uid}`;
   try {
     const adminRef = doc(db, 'admins', user.uid);
     const snap = await getDoc(adminRef);
+    const isDev = user.email === DEVELOPER_EMAIL && user.emailVerified;
+
     if (snap.exists()) {
+      const record = snap.data() as AdminRecord;
+      const role: AdminRole = isDev
+        ? 'super_admin'
+        : record.role === 'super_admin'
+          ? 'super_admin'
+          : 'admin';
+
+      if (isDev && record.role !== 'super_admin') {
+        await updateDoc(adminRef, { role: 'super_admin' });
+      }
       return {
         isAdmin: true,
-        adminRecord: snap.data() as AdminRecord,
+        isSuperAdmin: role === 'super_admin',
+        adminRecord: { ...record, role },
       };
     }
 
-    if (user.email === DEVELOPER_EMAIL && user.emailVerified) {
+    if (isDev) {
       const batch = writeBatch(db);
       const record = {
         uid: user.uid,
         email: user.email,
-        displayName: clamp(user.displayName || 'Developer Admin', FIELD_LIMITS.nameMax),
+        displayName: clamp(user.displayName || 'Super Admin', FIELD_LIMITS.nameMax),
         tokenId: 'DEVELOPER_BOOTSTRAP',
+        role: 'super_admin' as AdminRole,
+        assignedClinicId: '',
         createdAt: serverTimestamp(),
       };
       batch.set(adminRef, record);
@@ -122,16 +144,16 @@ export async function checkUserAdminStatus(
       const userSnap = await getDoc(userRef);
       if (userSnap.exists()) {
         batch.update(userRef, {
-          displayName: clamp(user.displayName || 'Developer Admin', FIELD_LIMITS.nameMax),
-          role: 'admin',
+          displayName: record.displayName,
+          role: 'super_admin',
           updatedAt: serverTimestamp(),
         });
       } else {
         batch.set(userRef, {
           uid: user.uid,
-          displayName: clamp(user.displayName || 'Developer Admin', FIELD_LIMITS.nameMax),
+          displayName: record.displayName,
           email: user.email,
-          role: 'admin',
+          role: 'super_admin',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -139,16 +161,19 @@ export async function checkUserAdminStatus(
       await batch.commit();
       return {
         isAdmin: true,
+        isSuperAdmin: true,
         adminRecord: {
           uid: user.uid,
           email: user.email,
           displayName: record.displayName,
           tokenId: 'DEVELOPER_BOOTSTRAP',
+          role: 'super_admin',
+          assignedClinicId: '',
         },
       };
     }
 
-    return { isAdmin: false, adminRecord: null };
+    return { isAdmin: false, isSuperAdmin: false, adminRecord: null };
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, path);
   }
@@ -206,6 +231,9 @@ export async function registerAdminWithToken(
     throw new Error(verification.reason || 'Invalid registration token.');
   }
 
+  const grantedRole: AdminRole =
+    verification.token.tokenRole === 'super_admin' ? 'super_admin' : 'admin';
+
   const tokenRef = doc(db, 'adminTokens', code);
   const adminRef = doc(db, 'admins', user.uid);
   const userRef = doc(db, 'users', user.uid);
@@ -230,13 +258,15 @@ export async function registerAdminWithToken(
       email,
       displayName,
       tokenId: code,
+      role: grantedRole,
+      assignedClinicId: '',
       createdAt: serverTimestamp(),
     });
 
     if (existingUserSnap.exists()) {
       batch.update(userRef, {
         displayName,
-        role: 'admin',
+        role: grantedRole,
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -244,7 +274,7 @@ export async function registerAdminWithToken(
         uid: user.uid,
         displayName,
         email,
-        role: 'admin',
+        role: grantedRole,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -256,6 +286,8 @@ export async function registerAdminWithToken(
       email,
       displayName,
       tokenId: code,
+      role: grantedRole,
+      assignedClinicId: '',
     };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `admins/${user.uid}`);
@@ -266,6 +298,7 @@ export async function createAdminToken(
   adminUid: string,
   label: string,
   customCode?: string,
+  tokenRole: AdminRole = 'admin',
 ): Promise<string> {
   const code = (customCode?.trim() || generateAdminTokenCode()).toUpperCase();
   if (!/^[a-zA-Z0-9_\-]{8,64}$/.test(code)) {
@@ -280,6 +313,7 @@ export async function createAdminToken(
     await setDoc(ref, {
       tokenCode: code,
       label: clamp(label || 'Clinic Admin Invite', FIELD_LIMITS.tokenLabelMax),
+      tokenRole,
       active: true,
       inUse: false,
       usedByUid: '',
@@ -313,32 +347,303 @@ export async function deleteAdminToken(tokenId: string): Promise<void> {
   }
 }
 
+export async function updateAdminRole(
+  targetUid: string,
+  role: AdminRole,
+  assignedClinicId = '',
+): Promise<void> {
+  const path = `admins/${targetUid}`;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admins', targetUid), {
+      role,
+      assignedClinicId: clamp(assignedClinicId, 128),
+    });
+    const userRef = doc(db, 'users', targetUid);
+    const userSnap = await getDoc(userRef);
+    if (userSnap.exists()) {
+      batch.update(userRef, {
+        role,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function revokeAdminRecord(targetUid: string): Promise<void> {
+  const path = `admins/${targetUid}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'admins', targetUid));
+    const userRef = doc(db, 'users', targetUid);
+    const userSnap = await getDoc(userRef);
+    if (userSnap.exists()) {
+      batch.update(userRef, {
+        role: 'customer',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
 export async function createClinic(
   uid: string,
   input: {
     name: string;
     address: string;
     city: string;
+    locationLabel?: string;
+    placeId?: string;
+    latitude?: number;
+    longitude?: number;
+    hasCoordinates?: boolean;
     phone: string;
     hours: string;
+    coverPhotoUrl?: string;
+    clinicPhotoUrl?: string;
+    subscriptionPlan?: SubscriptionPlan;
   },
 ): Promise<string> {
   const ref = doc(collection(db, 'clinics'));
+  const todayIso = formatIsoDate(new Date());
+  const plan: SubscriptionPlan = input.subscriptionPlan === 'annual' ? 'annual' : 'monthly';
+  const nextBillingDate = addMonthsIso(todayIso, plan === 'annual' ? 12 : 1);
+
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    isPublicCatalog: true,
+    name: clamp(input.name, FIELD_LIMITS.nameMax),
+    address: clamp(input.address, FIELD_LIMITS.addressMax),
+    city: clamp(input.city, FIELD_LIMITS.cityMax),
+    locationLabel: clamp(input.locationLabel || input.city || '', FIELD_LIMITS.locationLabelMax),
+    placeId: clamp(input.placeId || '', FIELD_LIMITS.placeIdMax),
+    hasCoordinates: Boolean(
+      input.hasCoordinates &&
+        typeof input.latitude === 'number' &&
+        typeof input.longitude === 'number',
+    ),
+    phone: clamp(input.phone, FIELD_LIMITS.phoneMax),
+    hours: clamp(input.hours, FIELD_LIMITS.hoursMax),
+    coverPhotoUrl: clamp(input.coverPhotoUrl || '', FIELD_LIMITS.imageUrlMax),
+    clinicPhotoUrl: clamp(input.clinicPhotoUrl || '', FIELD_LIMITS.imageUrlMax),
+    subscriptionPlan: plan,
+    subscriptionStatus: 'active',
+    billingCycleAnchor: todayIso,
+    nextBillingDate,
+    paymentFailedAt: '',
+    gracePeriodEndsAt: '',
+    lastPaymentDate: todayIso,
+    lastPaymentStatus: 'paid',
+    monthlyFeeUsd: DEFAULT_MONTHLY_FEE_USD,
+    annualFeeUsd: DEFAULT_ANNUAL_FEE_USD,
+    holdReason: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (typeof input.latitude === 'number' && !Number.isNaN(input.latitude)) {
+    payload.latitude = input.latitude;
+  }
+  if (typeof input.longitude === 'number' && !Number.isNaN(input.longitude)) {
+    payload.longitude = input.longitude;
+  }
+
   try {
-    await setDoc(ref, {
-      ownerId: uid,
-      isPublicCatalog: true,
-      name: clamp(input.name, FIELD_LIMITS.nameMax),
-      address: clamp(input.address, FIELD_LIMITS.addressMax),
-      city: clamp(input.city, FIELD_LIMITS.cityMax),
-      phone: clamp(input.phone, FIELD_LIMITS.phoneMax),
-      hours: clamp(input.hours, FIELD_LIMITS.hoursMax),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(ref, payload);
     return ref.id;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `clinics/${ref.id}`);
+  }
+}
+
+export async function updateClinicProfile(
+  clinicId: string,
+  updates: {
+    name: string;
+    address: string;
+    city: string;
+    locationLabel?: string;
+    placeId?: string;
+    latitude?: number;
+    longitude?: number;
+    hasCoordinates?: boolean;
+    phone: string;
+    hours: string;
+    coverPhotoUrl?: string;
+    clinicPhotoUrl?: string;
+    isPublicCatalog?: boolean;
+  },
+): Promise<void> {
+  const path = `clinics/${clinicId}`;
+  const payload: Record<string, unknown> = {
+    name: clamp(updates.name, FIELD_LIMITS.nameMax),
+    address: clamp(updates.address, FIELD_LIMITS.addressMax),
+    city: clamp(updates.city, FIELD_LIMITS.cityMax),
+    locationLabel: clamp(updates.locationLabel || '', FIELD_LIMITS.locationLabelMax),
+    placeId: clamp(updates.placeId || '', FIELD_LIMITS.placeIdMax),
+    hasCoordinates: Boolean(
+      updates.hasCoordinates &&
+        typeof updates.latitude === 'number' &&
+        typeof updates.longitude === 'number',
+    ),
+    phone: clamp(updates.phone, FIELD_LIMITS.phoneMax),
+    hours: clamp(updates.hours, FIELD_LIMITS.hoursMax),
+    coverPhotoUrl: clamp(updates.coverPhotoUrl || '', FIELD_LIMITS.imageUrlMax),
+    clinicPhotoUrl: clamp(updates.clinicPhotoUrl || '', FIELD_LIMITS.imageUrlMax),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (typeof updates.isPublicCatalog === 'boolean') {
+    payload.isPublicCatalog = updates.isPublicCatalog;
+  }
+  if (typeof updates.latitude === 'number' && !Number.isNaN(updates.latitude)) {
+    payload.latitude = updates.latitude;
+  }
+  if (typeof updates.longitude === 'number' && !Number.isNaN(updates.longitude)) {
+    payload.longitude = updates.longitude;
+  }
+
+  try {
+    await updateDoc(doc(db, 'clinics', clinicId), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function settleClinicSubscription(
+  clinicId: string,
+  plan: SubscriptionPlan,
+  settledDateIso = formatIsoDate(new Date()),
+): Promise<void> {
+  const path = `clinics/${clinicId}`;
+  const nextBillingDate = addMonthsIso(settledDateIso, plan === 'annual' ? 12 : 1);
+  try {
+    await updateDoc(doc(db, 'clinics', clinicId), {
+      subscriptionPlan: plan,
+      subscriptionStatus: 'active',
+      billingCycleAnchor: settledDateIso,
+      nextBillingDate,
+      paymentFailedAt: '',
+      gracePeriodEndsAt: '',
+      lastPaymentDate: settledDateIso,
+      lastPaymentStatus: 'paid',
+      holdReason: '',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function recordClinicPaymentFailure(
+  clinic: Clinic,
+  failedDateIso = formatIsoDate(new Date()),
+): Promise<void> {
+  const path = `clinics/${clinic.id}`;
+  const graceEnds = addMonthsIso(failedDateIso, 1);
+  const todayIso = formatIsoDate(new Date());
+  const isAlreadyExpired = todayIso > graceEnds;
+
+  try {
+    await updateDoc(doc(db, 'clinics', clinic.id), {
+      subscriptionStatus: isAlreadyExpired ? 'on_hold' : 'past_due',
+      paymentFailedAt: failedDateIso,
+      gracePeriodEndsAt: graceEnds,
+      lastPaymentStatus: 'failed',
+      holdReason: isAlreadyExpired
+        ? '1-month grace window expired without settlement. Bookings paused.'
+        : '',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function putClinicOnHold(
+  clinicId: string,
+  reason = 'Clinic placed on hold pending subscription settlement.',
+): Promise<void> {
+  const path = `clinics/${clinicId}`;
+  try {
+    await updateDoc(doc(db, 'clinics', clinicId), {
+      subscriptionStatus: 'on_hold',
+      holdReason: clamp(reason, FIELD_LIMITS.holdReasonMax),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function syncOverdueClinicHolds(clinics: Clinic[]): Promise<number> {
+  const todayIso = formatIsoDate(new Date());
+  const overdue = clinics.filter((c) => {
+    const evalSub = evaluateClinicSubscription(c, todayIso);
+    return c.subscriptionStatus === 'past_due' && evalSub.isGraceExpired;
+  });
+  if (overdue.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const clinic of overdue) {
+      batch.update(doc(db, 'clinics', clinic.id), {
+        subscriptionStatus: 'on_hold',
+        holdReason: '1-month grace period expired without payment settlement. Bookings paused.',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return overdue.length;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'clinics/syncOverdueHolds');
+  }
+}
+
+export async function updateClinicFees(
+  clinicId: string,
+  monthlyFeeUsd: number,
+  annualFeeUsd: number,
+): Promise<void> {
+  const path = `clinics/${clinicId}`;
+  try {
+    await updateDoc(doc(db, 'clinics', clinicId), {
+      monthlyFeeUsd: Math.max(0, Math.min(50000, Math.round(monthlyFeeUsd))),
+      annualFeeUsd: Math.max(0, Math.min(500000, Math.round(annualFeeUsd))),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleClinicPublicCatalog(
+  clinicId: string,
+  isPublicCatalog: boolean,
+): Promise<void> {
+  const path = `clinics/${clinicId}`;
+  try {
+    await updateDoc(doc(db, 'clinics', clinicId), {
+      isPublicCatalog,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteClinic(clinicId: string): Promise<void> {
+  const path = `clinics/${clinicId}`;
+  try {
+    await deleteDoc(doc(db, 'clinics', clinicId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 
@@ -347,6 +652,7 @@ export async function createDoctor(
   clinic: Clinic,
   input: {
     fullName: string;
+    profilePictureUrl?: string;
     direction: string;
     specialtyTitle: string;
     services: string[];
@@ -372,6 +678,7 @@ export async function createDoctor(
     await setDoc(ref, {
       ownerId: uid,
       fullName: clamp(input.fullName, FIELD_LIMITS.nameMax),
+      profilePictureUrl: clamp(input.profilePictureUrl || '', FIELD_LIMITS.imageUrlMax),
       direction: clamp(input.direction, FIELD_LIMITS.directionMax),
       specialtyTitle: clamp(input.specialtyTitle, FIELD_LIMITS.specialtyMax),
       services: cleanServices,
@@ -406,20 +713,35 @@ export async function updateDoctorSchedule(
     breakEnd: string;
     slotDurationMinutes: number;
     active: boolean;
+    profilePictureUrl?: string;
+    room?: string;
+    bio?: string;
   },
 ): Promise<void> {
   const path = `doctors/${doctorId}`;
+  const payload: Record<string, unknown> = {
+    workingDays: updates.workingDays.slice(0, 7),
+    shiftStart: updates.shiftStart,
+    shiftEnd: updates.shiftEnd,
+    breakStart: updates.breakStart || '',
+    breakEnd: updates.breakEnd || '',
+    slotDurationMinutes: updates.slotDurationMinutes,
+    active: updates.active,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (updates.profilePictureUrl !== undefined) {
+    payload.profilePictureUrl = clamp(updates.profilePictureUrl, FIELD_LIMITS.imageUrlMax);
+  }
+  if (updates.room !== undefined) {
+    payload.room = clamp(updates.room || 'Room 101', FIELD_LIMITS.roomMax);
+  }
+  if (updates.bio !== undefined) {
+    payload.bio = clamp(updates.bio, FIELD_LIMITS.bioMax);
+  }
+
   try {
-    await updateDoc(doc(db, 'doctors', doctorId), {
-      workingDays: updates.workingDays.slice(0, 7),
-      shiftStart: updates.shiftStart,
-      shiftEnd: updates.shiftEnd,
-      breakStart: updates.breakStart || '',
-      breakEnd: updates.breakEnd || '',
-      slotDurationMinutes: updates.slotDurationMinutes,
-      active: updates.active,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'doctors', doctorId), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -544,6 +866,130 @@ export async function updatePatient(
   }
 }
 
+export async function importPatientsBatch(
+  adminUid: string,
+  rows: {
+    mrn: string;
+    fullName: string;
+    phone: string;
+    email: string;
+    dateOfBirth: string;
+    gender: Gender;
+    bloodType: BloodType;
+    allergies: string;
+    chronicConditions: string;
+    emergencyContact: string;
+    address: string;
+    notes: string;
+  }[],
+  existingPatients: Patient[],
+  duplicateMode: 'skip' | 'update',
+): Promise<{ created: number; updated: number; skipped: number }> {
+  const existingByMrn = new Map<string, Patient>();
+  existingPatients.forEach((p) => {
+    existingByMrn.set(p.mrn.trim().toUpperCase(), p);
+  });
+
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  const CHUNK_SIZE = 400;
+  let batch = writeBatch(db);
+  let opCount = 0;
+
+  const flushBatch = async () => {
+    if (opCount === 0) return;
+    await batch.commit();
+    batch = writeBatch(db);
+    opCount = 0;
+  };
+
+  try {
+    for (const row of rows) {
+      const mrnKey = row.mrn.trim().toUpperCase();
+      const existing = existingByMrn.get(mrnKey);
+
+      if (existing) {
+        if (duplicateMode === 'skip') {
+          skipped += 1;
+          continue;
+        }
+        batch.update(doc(db, 'patients', existing.id), {
+          fullName: clamp(row.fullName, FIELD_LIMITS.nameMax),
+          phone: clamp(row.phone, FIELD_LIMITS.phoneMax),
+          email: clamp(row.email, 200),
+          dateOfBirth: clamp(row.dateOfBirth, 20),
+          gender: row.gender,
+          bloodType: row.bloodType,
+          allergies: clamp(row.allergies || 'None reported', FIELD_LIMITS.allergiesMax),
+          chronicConditions: clamp(
+            row.chronicConditions || 'None reported',
+            FIELD_LIMITS.chronicMax,
+          ),
+          emergencyContact: clamp(row.emergencyContact, FIELD_LIMITS.emergencyMax),
+          address: clamp(row.address, FIELD_LIMITS.addressMax),
+          notes: clamp(row.notes, FIELD_LIMITS.notesMax),
+          updatedAt: serverTimestamp(),
+        });
+        updated += 1;
+        opCount += 1;
+      } else {
+        const ref = doc(collection(db, 'patients'));
+        batch.set(ref, {
+          ownerId: adminUid,
+          customerUid: adminUid,
+          mrn: clamp(row.mrn, 32),
+          fullName: clamp(row.fullName, FIELD_LIMITS.nameMax),
+          phone: clamp(row.phone, FIELD_LIMITS.phoneMax),
+          email: clamp(row.email, 200),
+          dateOfBirth: clamp(row.dateOfBirth, 20),
+          gender: row.gender,
+          bloodType: row.bloodType,
+          allergies: clamp(row.allergies || 'None reported', FIELD_LIMITS.allergiesMax),
+          chronicConditions: clamp(
+            row.chronicConditions || 'None reported',
+            FIELD_LIMITS.chronicMax,
+          ),
+          emergencyContact: clamp(row.emergencyContact, FIELD_LIMITS.emergencyMax),
+          address: clamp(row.address, FIELD_LIMITS.addressMax),
+          notes: clamp(row.notes, FIELD_LIMITS.notesMax),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        existingByMrn.set(mrnKey, {
+          id: ref.id,
+          ownerId: adminUid,
+          customerUid: adminUid,
+          mrn: row.mrn,
+          fullName: row.fullName,
+          phone: row.phone,
+          email: row.email,
+          dateOfBirth: row.dateOfBirth,
+          gender: row.gender,
+          bloodType: row.bloodType,
+          allergies: row.allergies,
+          chronicConditions: row.chronicConditions,
+          emergencyContact: row.emergencyContact,
+          address: row.address,
+          notes: row.notes,
+        });
+        created += 1;
+        opCount += 1;
+      }
+
+      if (opCount >= CHUNK_SIZE) {
+        await flushBatch();
+      }
+    }
+
+    await flushBatch();
+    return { created, updated, skipped };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'patients/importBatch');
+  }
+}
+
 export async function loadPatientVisits(
   patientId: string,
   customerUidFilter?: string,
@@ -621,6 +1067,13 @@ export async function bookAppointment(
     existingPatient?: Patient | null;
   },
 ): Promise<{ appointmentId: string; recordNumber: string; patientId: string }> {
+  const subEval = evaluateClinicSubscription(params.clinic);
+  if (!subEval.canAcceptBookings) {
+    throw new Error(
+      `${params.clinic.name} is currently on hold due to an unsettled subscription and cannot accept new bookings.`,
+    );
+  }
+
   let patientId = params.existingPatient?.id || '';
   const customerUid = params.existingPatient?.customerUid || uid;
 
@@ -723,7 +1176,6 @@ export async function updateAppointmentStatus(
         updatedAt: serverTimestamp(),
       });
     } else {
-      // Customer cancelling their own scheduled booking
       batch.update(doc(db, 'appointments', appointment.id), {
         status,
         updatedAt: serverTimestamp(),
@@ -820,6 +1272,10 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     );
     if (!existingCheck.empty) return;
 
+    const todayIso = formatIsoDate(new Date());
+    const monthlyNext = addMonthsIso(todayIso, 1);
+    const annualNext = addMonthsIso(todayIso, 12);
+
     // Batch 1: Clinics
     const clinicBatch = writeBatch(db);
     const c1 = doc(collection(db, 'clinics'));
@@ -830,26 +1286,47 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: c1,
         name: 'Central Medical Pavilion',
-        address: 'Kyiv, st. Shevchenka 48',
+        address: 'Tarasa Shevchenka Blvd 48, Kyiv',
         city: 'Kyiv',
+        locationLabel: 'Shevchenkivskyi District · Downtown Pavilion',
+        latitude: 50.4455,
+        longitude: 30.4998,
         phone: '+380 44 234 8910',
         hours: 'Mon–Sat · 08:30–18:30',
+        coverPhotoUrl: '/media/clinic-central-cover.svg',
+        clinicPhotoUrl: '/media/clinic-central-photo.svg',
+        subscriptionPlan: 'annual' as SubscriptionPlan,
+        nextBillingDate: annualNext,
       },
       {
         ref: c2,
         name: 'Northside Diagnostic Center',
-        address: '410 Meridian Ave, Suite 200',
+        address: '410 Meridian Ave, Suite 200, Chicago',
         city: 'Northside',
+        locationLabel: 'Lincoln Park · Diagnostic Campus',
+        latitude: 41.9214,
+        longitude: -87.6513,
         phone: '+1 (555) 289-4100',
         hours: 'Mon–Fri · 08:00–17:30',
+        coverPhotoUrl: '/media/clinic-northside-cover.svg',
+        clinicPhotoUrl: '/media/clinic-northside-photo.svg',
+        subscriptionPlan: 'monthly' as SubscriptionPlan,
+        nextBillingDate: monthlyNext,
       },
       {
         ref: c3,
         name: 'Harborview Family Wing',
-        address: '88 Waterfront Blvd, Floor 3',
+        address: '88 Seaport Blvd, Floor 3, Boston',
         city: 'Harborview',
+        locationLabel: 'Seaport District · Waterfront Clinic',
+        latitude: 42.3519,
+        longitude: -71.0446,
         phone: '+1 (555) 394-7712',
         hours: 'Mon–Sat · 09:00–17:00',
+        coverPhotoUrl: '/media/clinic-harborview-cover.svg',
+        clinicPhotoUrl: '/media/clinic-harborview-photo.svg',
+        subscriptionPlan: 'monthly' as SubscriptionPlan,
+        nextBillingDate: monthlyNext,
       },
     ];
 
@@ -860,8 +1337,26 @@ export async function seedStarterClinic(uid: string): Promise<void> {
         name: c.name,
         address: c.address,
         city: c.city,
+        locationLabel: c.locationLabel,
+        placeId: '',
+        latitude: c.latitude,
+        longitude: c.longitude,
+        hasCoordinates: true,
         phone: c.phone,
         hours: c.hours,
+        coverPhotoUrl: c.coverPhotoUrl,
+        clinicPhotoUrl: c.clinicPhotoUrl,
+        subscriptionPlan: c.subscriptionPlan,
+        subscriptionStatus: 'active',
+        billingCycleAnchor: todayIso,
+        nextBillingDate: c.nextBillingDate,
+        paymentFailedAt: '',
+        gracePeriodEndsAt: '',
+        lastPaymentDate: todayIso,
+        lastPaymentStatus: 'paid',
+        monthlyFeeUsd: DEFAULT_MONTHLY_FEE_USD,
+        annualFeeUsd: DEFAULT_ANNUAL_FEE_USD,
+        holdReason: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -881,6 +1376,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: d1,
         fullName: 'Shevchenko Elena Nikolaevna',
+        profilePictureUrl: '/media/doctor-elena.svg',
         direction: 'Dermatology',
         specialtyTitle: 'dermatologist',
         services: [
@@ -903,6 +1399,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: d2,
         fullName: 'Dr. Marcus Vance',
+        profilePictureUrl: '/media/doctor-marcus.svg',
         direction: 'Cardiology',
         specialtyTitle: 'cardiologist',
         services: [
@@ -925,6 +1422,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: d3,
         fullName: 'Dr. Nadia Kovalenko',
+        profilePictureUrl: '/media/doctor-nadia.svg',
         direction: 'Pediatrics',
         specialtyTitle: 'pediatrician',
         services: [
@@ -947,6 +1445,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: d4,
         fullName: 'Dr. David Okafor',
+        profilePictureUrl: '/media/doctor-david.svg',
         direction: 'Orthopedics',
         specialtyTitle: 'orthopedic surgeon',
         services: [
@@ -969,6 +1468,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: d5,
         fullName: 'Dr. Claire Moreau',
+        profilePictureUrl: '/media/doctor-claire.svg',
         direction: 'Neurology',
         specialtyTitle: 'neurologist',
         services: [
@@ -991,6 +1491,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       {
         ref: d6,
         fullName: 'Dr. Hannah Lindqvist',
+        profilePictureUrl: '/media/doctor-hannah.svg',
         direction: 'General Practice',
         specialtyTitle: 'family physician',
         services: [
@@ -1016,6 +1517,7 @@ export async function seedStarterClinic(uid: string): Promise<void> {
       staffBatch.set(d.ref, {
         ownerId: uid,
         fullName: d.fullName,
+        profilePictureUrl: d.profilePictureUrl,
         direction: d.direction,
         specialtyTitle: d.specialtyTitle,
         services: d.services,
@@ -1130,7 +1632,6 @@ export async function seedStarterClinic(uid: string): Promise<void> {
     // Batch 3: Sample Appointments, BookedSlots, & Clinical Visit Notes
     const activityBatch = writeBatch(db);
     const today = new Date();
-    const todayIso = formatIsoDate(today);
     const tomorrow = new Date(today);
     tomorrow.setDate(today.getDate() + 1);
     const tomorrowIso = formatIsoDate(tomorrow);

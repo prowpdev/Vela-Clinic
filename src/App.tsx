@@ -1,7 +1,7 @@
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { Database, LogIn, LogOut, ShieldCheck } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminAuthGate } from './components/AdminAuthGate';
 import { AdminTokensView } from './components/AdminTokensView';
 import { AppointmentsQueueView } from './components/AppointmentsQueueView';
@@ -11,6 +11,7 @@ import { CustomerProfileView } from './components/CustomerProfileView';
 import { DoctorSchedulesView } from './components/DoctorSchedulesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PatientRecordsView } from './components/PatientRecordsView';
+import { SuperAdminClinicsView } from './components/SuperAdminClinicsView';
 import { TopBar } from './components/TopBar';
 import {
   auth,
@@ -25,8 +26,10 @@ import {
   checkUserAdminStatus,
   ensureCustomerAccount,
   seedStarterClinic,
+  syncOverdueClinicHolds,
 } from './services/clinicService';
 import type {
+  AdminRecord,
   AdminToken,
   AdminView,
   Appointment,
@@ -37,6 +40,7 @@ import type {
   Patient,
   ScheduleBlock,
 } from './types/clinic';
+import { evaluateClinicSubscription } from './utils/subscription';
 
 type PortalMode = 'customer' | 'admin';
 
@@ -51,7 +55,9 @@ function ClinicApp() {
   const [roleReady, setRoleReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
 
   const [customerView, setCustomerView] = useState<CustomerView>('book');
   const [adminView, setAdminView] = useState<AdminView>('appointments');
@@ -63,6 +69,7 @@ function ClinicApp() {
   const [patients, setPatients] = useState<Patient[]>([]);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [adminTokens, setAdminTokens] = useState<AdminToken[]>([]);
+  const [registeredAdmins, setRegisteredAdmins] = useState<AdminRecord[]>([]);
   const [loadingData, setLoadingData] = useState(false);
   const [seeding, setSeeding] = useState(false);
 
@@ -70,6 +77,14 @@ function ClinicApp() {
   const [preselectedPatient, setPreselectedPatient] = useState<Patient | null>(null);
   const [preselectedDoctorId, setPreselectedDoctorId] = useState<string | null>(null);
   const [openPatientChartId, setOpenPatientChartId] = useState<string | null>(null);
+  const syncedHoldIdsRef = useRef<string>('');
+
+  // Google Maps Demo Project Key quota banner listener
+  useEffect(() => {
+    const handler = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handler);
+    return () => window.removeEventListener('gmp-quota-exceeded', handler);
+  }, []);
 
   const navigatePortal = useCallback((nextPortal: PortalMode) => {
     if (typeof window !== 'undefined') {
@@ -92,6 +107,7 @@ function ClinicApp() {
   const refreshRole = useCallback(async (currentUser: User | null) => {
     if (!currentUser) {
       setIsAdmin(false);
+      setIsSuperAdmin(false);
       setRoleReady(true);
       return;
     }
@@ -99,11 +115,13 @@ function ClinicApp() {
     try {
       const status = await checkUserAdminStatus(currentUser);
       setIsAdmin(status.isAdmin);
+      setIsSuperAdmin(status.isSuperAdmin);
       if (!status.isAdmin) {
         await ensureCustomerAccount(currentUser);
       }
     } catch {
       setIsAdmin(false);
+      setIsSuperAdmin(false);
     } finally {
       setRoleReady(true);
     }
@@ -173,6 +191,7 @@ function ClinicApp() {
       setPatients([]);
       setAppointments([]);
       setAdminTokens([]);
+      setRegisteredAdmins([]);
       return;
     }
 
@@ -213,8 +232,6 @@ function ClinicApp() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'scheduleBlocks'),
     );
 
-    // Strictly isolate PII queries: Admin portal gets clinic-wide records only if isAdmin;
-    // Customer portal always scopes strictly to customerUid == uid.
     const adminActive = isAdmin && portalMode === 'admin';
 
     const patientsQuery = adminActive
@@ -258,6 +275,7 @@ function ClinicApp() {
     );
 
     let unsubTokens: (() => void) | undefined;
+    let unsubAdmins: (() => void) | undefined;
     if (adminActive) {
       unsubTokens = onSnapshot(
         query(collection(db, 'adminTokens'), limit(100)),
@@ -271,8 +289,23 @@ function ClinicApp() {
         },
         (err) => handleFirestoreError(err, OperationType.LIST, 'adminTokens'),
       );
+
+      if (isSuperAdmin) {
+        unsubAdmins = onSnapshot(
+          query(collection(db, 'admins'), limit(100)),
+          (snap) => {
+            setRegisteredAdmins(
+              snap.docs.map((d) => d.data() as AdminRecord),
+            );
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, 'admins'),
+        );
+      } else {
+        setRegisteredAdmins([]);
+      }
     } else {
       setAdminTokens([]);
+      setRegisteredAdmins([]);
     }
 
     return () => {
@@ -281,8 +314,28 @@ function ClinicApp() {
       unsubPatients();
       unsubAppointments();
       if (unsubTokens) unsubTokens();
+      if (unsubAdmins) unsubAdmins();
     };
-  }, [authReady, roleReady, uid, isAdmin, portalMode]);
+  }, [authReady, roleReady, uid, isAdmin, isSuperAdmin, portalMode]);
+
+  // Automatically enforce expired 1-month holds when an admin views the workspace
+  useEffect(() => {
+    if (!uid || !isAdmin || portalMode !== 'admin' || clinics.length === 0) return;
+    const expiredIds = clinics
+      .filter((c) => {
+        const sub = evaluateClinicSubscription(c);
+        return c.subscriptionStatus === 'past_due' && sub.isGraceExpired;
+      })
+      .map((c) => c.id)
+      .sort()
+      .join(',');
+
+    if (!expiredIds || syncedHoldIdsRef.current === expiredIds) return;
+    syncedHoldIdsRef.current = expiredIds;
+    syncOverdueClinicHolds(clinics).catch(() => {
+      // Non-fatal background sync
+    });
+  }, [uid, isAdmin, portalMode, clinics]);
 
   const handleSignIn = async () => {
     setAuthError('');
@@ -309,12 +362,33 @@ function ClinicApp() {
 
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#0B1F51]">
+      {quotaExceeded && (
+        <div
+          role="alert"
+          className="sticky top-0 z-50 border-b border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+        >
+          <span>
+            <strong>Google Maps daily demo quota reached</strong> — this demo key is shared across prototypes and resets after midnight Pacific. Connect your own Cloud project API key via{' '}
+            <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> to lift the cap.
+          </span>
+          <a
+            href="https://console.cloud.google.com/apis/credentials"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-semibold underline whitespace-nowrap"
+          >
+            Cloud Credentials →
+          </a>
+        </div>
+      )}
+
       {portalMode === 'admin' ? (
         <TopBar
           mode="admin"
           activeView={adminView}
           onNavigate={setAdminView}
           isAdminAuthenticated={adminAuthorized}
+          isSuperAdmin={isSuperAdmin}
           onPrimaryAction={() => {
             if (!adminAuthorized) {
               handleSignIn();
@@ -355,7 +429,7 @@ function ClinicApp() {
                 <div className="flex flex-wrap items-center gap-2 text-slate-600">
                   <span className="inline-flex items-center gap-1 font-semibold text-[#0B1F51]">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Admin: {user.email}
+                    {isSuperAdmin ? 'Super Admin' : 'Admin'}: {user.email}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{clinics.length} Clinics</span>
@@ -501,6 +575,16 @@ function ClinicApp() {
                 />
               )}
 
+              {adminView === 'clinics' && uid && (
+                <SuperAdminClinicsView
+                  uid={uid}
+                  isSuperAdmin={isSuperAdmin}
+                  clinics={clinics}
+                  doctors={doctors}
+                  admins={registeredAdmins}
+                />
+              )}
+
               {adminView === 'patients' && (
                 <PatientRecordsView
                   uid={uid}
@@ -519,7 +603,11 @@ function ClinicApp() {
               )}
 
               {adminView === 'tokens' && uid && (
-                <AdminTokensView uid={uid} tokens={adminTokens} />
+                <AdminTokensView
+                  uid={uid}
+                  tokens={adminTokens}
+                  isSuperAdmin={isSuperAdmin}
+                />
               )}
 
               {adminView === 'book' && (
@@ -589,12 +677,13 @@ function ClinicApp() {
         )}
       </main>
 
-      {/* Quiet Footer */}
       <footer className="border-t border-slate-100 py-5 text-xs text-slate-500">
         <div className="max-w-[1200px] mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2">
           <span>
             {portalMode === 'admin'
-              ? 'Vela Clinic Administration · Protected Staff Portal'
+              ? isSuperAdmin
+                ? 'Vela Clinic Super Admin · Platform Governance & Billing Portal'
+                : 'Vela Clinic Administration · Protected Staff Portal'
               : 'Vela Clinic · Patient Appointment & Care Portal'}
           </span>
           {portalMode === 'customer' ? (

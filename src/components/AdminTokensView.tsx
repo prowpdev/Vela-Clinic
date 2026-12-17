@@ -12,16 +12,22 @@ import {
   deleteAdminToken,
   setAdminTokenActive,
 } from '../services/clinicService';
-import type { AdminToken } from '../types/clinic';
+import type { AdminRole, AdminToken } from '../types/clinic';
 
 interface AdminTokensViewProps {
   uid: string;
   tokens: AdminToken[];
+  isSuperAdmin?: boolean;
 }
 
-export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
+export function AdminTokensView({
+  uid,
+  tokens,
+  isSuperAdmin = false,
+}: AdminTokensViewProps) {
   const [label, setLabel] = useState('');
   const [customCode, setCustomCode] = useState('');
+  const [tokenRole, setTokenRole] = useState<AdminRole>('admin');
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -37,9 +43,15 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
     setErrorMsg('');
     setCreating(true);
     try {
-      await createAdminToken(uid, label || 'Clinic Admin Invite', customCode || undefined);
+      await createAdminToken(
+        uid,
+        label || (tokenRole === 'super_admin' ? 'Super Admin Invite' : 'Clinic Admin Invite'),
+        customCode || undefined,
+        isSuperAdmin ? tokenRole : 'admin',
+      );
       setLabel('');
       setCustomCode('');
+      setTokenRole('admin');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to generate token.');
     } finally {
@@ -65,7 +77,7 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
           Admin Registration Tokens
         </h1>
         <p className="text-sm text-slate-600 mt-1">
-          Generate single-use tokens for new clinic administrators. Each token is verified in Firestore and locked once claimed.
+          Generate single-use tokens for clinic administrators{isSuperAdmin ? ' or platform Super Admins' : ''}. Each token is verified in Firestore and locked once claimed.
         </p>
       </div>
 
@@ -128,7 +140,11 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
           </p>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+        <div
+          className={`grid grid-cols-1 ${
+            isSuperAdmin ? 'sm:grid-cols-4' : 'sm:grid-cols-3'
+          } gap-3 items-end`}
+        >
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">
               Staff / Role Label
@@ -155,6 +171,21 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
               className="w-full rounded-xl bg-[#F7F9FC] border border-slate-200 px-3.5 py-2.5 text-sm font-mono uppercase text-[#0B1F51]"
             />
           </div>
+          {isSuperAdmin && (
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Granted Role
+              </label>
+              <select
+                value={tokenRole}
+                onChange={(e) => setTokenRole(e.target.value as AdminRole)}
+                className="w-full rounded-xl bg-[#F7F9FC] border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
+              >
+                <option value="admin">Clinic Admin</option>
+                <option value="super_admin">Super Admin</option>
+              </select>
+            </div>
+          )}
           <button
             type="submit"
             disabled={creating}
@@ -179,6 +210,7 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
                 <tr className="bg-[#F7F9FC] border-b border-slate-200 text-xs font-medium text-slate-500">
                   <th className="py-3 px-4">Token Code</th>
                   <th className="py-3 px-4">Label</th>
+                  <th className="py-3 px-4">Role</th>
                   <th className="py-3 px-4">State</th>
                   <th className="py-3 px-4">Claimed By UID</th>
                   <th className="py-3 px-4 text-right">Actions</th>
@@ -196,6 +228,7 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
                     : tok.active
                       ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                       : 'bg-red-50 text-red-800 border-red-200';
+                  const isSuperToken = tok.tokenRole === 'super_admin';
                   return (
                     <tr key={tok.id} className="hover:bg-[#F7F9FC]/60">
                       <td className="py-3.5 px-4 font-mono text-xs tabular-nums font-semibold text-[#0B1F51] whitespace-nowrap">
@@ -203,6 +236,9 @@ export function AdminTokensView({ uid, tokens }: AdminTokensViewProps) {
                       </td>
                       <td className="py-3.5 px-4 text-xs sm:text-sm text-[#0B1F51]">
                         {tok.label}
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap text-xs font-semibold text-[#0B1F51]">
+                        {isSuperToken ? 'Super Admin' : 'Clinic Admin'}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <span

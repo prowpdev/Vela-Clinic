@@ -40,8 +40,26 @@ service cloud.firestore {
       );
     }
 
+    function isSuperAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'jhomignacio08@gmail.com' ||
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          'role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin'
+        )
+      );
+    }
+
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isOptionalDateOrEmpty(data, key) {
+      return !(key in data) || (
+        data[key] is string &&
+        (data[key] == '' || (data[key].size() == 10 && data[key].matches('^\\d{4}-\\d{2}-\\d{2}$')))
+      );
     }
 
     // Connection test document
@@ -56,16 +74,17 @@ service cloud.firestore {
         && data.uid is string && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
-        && data.role is string && data.role in ['customer', 'admin']
+        && data.role is string && data.role in ['customer', 'admin', 'super_admin']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidAdminToken(data) {
       return data.keys().hasAll(['tokenCode', 'label', 'active', 'inUse', 'usedByUid', 'createdByUid', 'createdAt'])
-        && data.keys().hasOnly(['tokenCode', 'label', 'active', 'inUse', 'usedByUid', 'createdByUid', 'createdAt', 'usedAt'])
+        && data.keys().hasOnly(['tokenCode', 'label', 'tokenRole', 'active', 'inUse', 'usedByUid', 'createdByUid', 'createdAt', 'usedAt'])
         && data.tokenCode is string && data.tokenCode.size() >= 8 && data.tokenCode.size() <= 64 && isValidId(data.tokenCode)
         && data.label is string && data.label.size() >= 2 && data.label.size() <= 100
+        && (!('tokenRole' in data) || (data.tokenRole is string && data.tokenRole in ['admin', 'super_admin']))
         && data.active is bool
         && data.inUse is bool
         && data.usedByUid is string && data.usedByUid.size() <= 128
@@ -76,24 +95,51 @@ service cloud.firestore {
 
     function isValidAdminRecord(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'tokenId', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'tokenId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'tokenId', 'role', 'assignedClinicId', 'createdAt'])
         && data.uid is string && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.tokenId is string && data.tokenId.size() >= 4 && data.tokenId.size() <= 64 && isValidId(data.tokenId)
+        && (!('role' in data) || (data.role is string && data.role in ['admin', 'super_admin']))
+        && (!('assignedClinicId' in data) || (data.assignedClinicId is string && data.assignedClinicId.size() <= 128))
         && data.createdAt is timestamp;
     }
 
     function isValidClinic(data) {
       return data.keys().hasAll(['ownerId', 'isPublicCatalog', 'name', 'address', 'city', 'phone', 'hours', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'isPublicCatalog', 'name', 'address', 'city', 'phone', 'hours', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId', 'isPublicCatalog', 'name', 'address', 'city',
+          'locationLabel', 'placeId', 'latitude', 'longitude', 'hasCoordinates',
+          'phone', 'hours', 'coverPhotoUrl', 'clinicPhotoUrl',
+          'subscriptionPlan', 'subscriptionStatus', 'billingCycleAnchor', 'nextBillingDate',
+          'paymentFailedAt', 'gracePeriodEndsAt', 'lastPaymentDate', 'lastPaymentStatus',
+          'monthlyFeeUsd', 'annualFeeUsd', 'holdReason', 'createdAt', 'updatedAt'
+        ])
         && data.ownerId is string && isValidId(data.ownerId)
         && data.isPublicCatalog is bool
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
         && data.address is string && data.address.size() >= 4 && data.address.size() <= 240
         && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 140))
+        && (!('placeId' in data) || (data.placeId is string && data.placeId.size() <= 200))
+        && (!('latitude' in data) || (data.latitude is number && data.latitude >= -90 && data.latitude <= 90))
+        && (!('longitude' in data) || (data.longitude is number && data.longitude >= -180 && data.longitude <= 180))
+        && (!('hasCoordinates' in data) || data.hasCoordinates is bool)
         && data.phone is string && data.phone.size() >= 5 && data.phone.size() <= 40
         && data.hours is string && data.hours.size() >= 3 && data.hours.size() <= 100
+        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 80000))
+        && (!('clinicPhotoUrl' in data) || (data.clinicPhotoUrl is string && data.clinicPhotoUrl.size() <= 80000))
+        && (!('subscriptionPlan' in data) || (data.subscriptionPlan is string && data.subscriptionPlan in ['monthly', 'annual']))
+        && (!('subscriptionStatus' in data) || (data.subscriptionStatus is string && data.subscriptionStatus in ['active', 'past_due', 'on_hold']))
+        && isOptionalDateOrEmpty(data, 'billingCycleAnchor')
+        && isOptionalDateOrEmpty(data, 'nextBillingDate')
+        && isOptionalDateOrEmpty(data, 'paymentFailedAt')
+        && isOptionalDateOrEmpty(data, 'gracePeriodEndsAt')
+        && isOptionalDateOrEmpty(data, 'lastPaymentDate')
+        && (!('lastPaymentStatus' in data) || (data.lastPaymentStatus is string && data.lastPaymentStatus in ['paid', 'failed']))
+        && (!('monthlyFeeUsd' in data) || (data.monthlyFeeUsd is number && data.monthlyFeeUsd >= 0 && data.monthlyFeeUsd <= 50000))
+        && (!('annualFeeUsd' in data) || (data.annualFeeUsd is number && data.annualFeeUsd >= 0 && data.annualFeeUsd <= 500000))
+        && (!('holdReason' in data) || (data.holdReason is string && data.holdReason.size() <= 240))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -106,13 +152,14 @@ service cloud.firestore {
           'slotDurationMinutes', 'room', 'bio', 'active', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'fullName', 'direction', 'specialtyTitle', 'services',
+          'ownerId', 'fullName', 'profilePictureUrl', 'direction', 'specialtyTitle', 'services',
           'clinicId', 'clinicName', 'clinicAddress', 'workingDays',
           'shiftStart', 'shiftEnd', 'breakStart', 'breakEnd',
           'slotDurationMinutes', 'room', 'bio', 'active', 'createdAt', 'updatedAt'
         ])
         && data.ownerId is string && isValidId(data.ownerId)
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && (!('profilePictureUrl' in data) || (data.profilePictureUrl is string && data.profilePictureUrl.size() <= 80000))
         && data.direction is string && data.direction.size() >= 2 && data.direction.size() <= 80
         && data.specialtyTitle is string && data.specialtyTitle.size() >= 2 && data.specialtyTitle.size() <= 100
         && data.services is list && data.services.size() >= 1 && data.services.size() <= 10
@@ -266,7 +313,15 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           incoming().role == 'customer' ||
-          (incoming().role == 'admin' && (isDeveloper() || existsAfter(/databases/$(database)/documents/admins/$(userId))))
+          (incoming().role == 'admin' && (isDeveloper() || existsAfter(/databases/$(database)/documents/admins/$(userId)))) ||
+          (incoming().role == 'super_admin' && (
+            isDeveloper() ||
+            (
+              existsAfter(/databases/$(database)/documents/admins/$(userId)) &&
+              'role' in getAfter(/databases/$(database)/documents/admins/$(userId)).data &&
+              getAfter(/databases/$(database)/documents/admins/$(userId)).data.role == 'super_admin'
+            )
+          ))
         );
       allow update: if isValidId(userId)
         && isEmailVerified()
@@ -277,12 +332,13 @@ service cloud.firestore {
         && (
           (isOwner(userId) && incoming().role == existing().role && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])) ||
           (isOwner(userId) && incoming().role == 'admin' && existsAfter(/databases/$(database)/documents/admins/$(userId)) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt'])) ||
-          isAdmin()
+          (isOwner(userId) && incoming().role == 'super_admin' && existsAfter(/databases/$(database)/documents/admins/$(userId)) && 'role' in getAfter(/databases/$(database)/documents/admins/$(userId)).data && getAfter(/databases/$(database)/documents/admins/$(userId)).data.role == 'super_admin' && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt'])) ||
+          isSuperAdmin()
         );
       allow delete: if false;
     }
 
-    // Admin Registration Tokens (exact ID lookup allowed without PII; only admins can create/list/revoke)
+    // Admin Registration Tokens (exact ID lookup allowed without PII; only admins can create/list/revoke; super_admin tokens require isSuperAdmin)
     match /adminTokens/{tokenId} {
       allow get: if isValidId(tokenId);
       allow list: if isAdmin();
@@ -293,7 +349,8 @@ service cloud.firestore {
         && incoming().inUse == false
         && incoming().usedByUid == ''
         && incoming().createdByUid == request.auth.uid
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (!('tokenRole' in incoming()) || incoming().tokenRole == 'admin' || isSuperAdmin());
       allow update: if isValidId(tokenId)
         && isEmailVerified()
         && isValidAdminToken(incoming())
@@ -316,7 +373,7 @@ service cloud.firestore {
       allow delete: if isValidId(tokenId) && isAdmin();
     }
 
-    // Admins Registry (requires valid unused token or bootstrapped developer)
+    // Admins Registry (requires valid unused token or bootstrapped developer; role promotion/revocation restricted to Super Admin)
     match /admins/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
@@ -333,12 +390,29 @@ service cloud.firestore {
             && get(/databases/$(database)/documents/adminTokens/$(incoming().tokenId)).data.inUse == false
             && getAfter(/databases/$(database)/documents/adminTokens/$(incoming().tokenId)).data.inUse == true
             && getAfter(/databases/$(database)/documents/adminTokens/$(incoming().tokenId)).data.usedByUid == request.auth.uid
+            && (
+              !('role' in incoming()) ||
+              incoming().role == 'admin' ||
+              (
+                incoming().role == 'super_admin' &&
+                'tokenRole' in get(/databases/$(database)/documents/adminTokens/$(incoming().tokenId)).data &&
+                get(/databases/$(database)/documents/adminTokens/$(incoming().tokenId)).data.tokenRole == 'super_admin'
+              )
+            )
           )
         );
-      allow update, delete: if false;
+      allow update: if isValidId(userId)
+        && isSuperAdmin()
+        && isValidAdminRecord(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().tokenId == existing().tokenId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'assignedClinicId', 'displayName']);
+      allow delete: if isValidId(userId) && isSuperAdmin() && userId != request.auth.uid;
     }
 
-    // Clinics Collection (public catalog read; admin-only write)
+    // Clinics Collection (public catalog read; admin create/update; super admin oversees holds, fees, and deletion)
     match /clinics/{clinicId} {
       allow get: if isValidId(clinicId) && (existing().isPublicCatalog == true || isAdmin());
       allow list: if isAdmin() || existing().isPublicCatalog == true;
@@ -353,11 +427,15 @@ service cloud.firestore {
         && isValidClinic(incoming())
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
-      allow delete: if isValidId(clinicId) && isAdmin();
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          !incoming().diff(existing()).affectedKeys().hasAny(['monthlyFeeUsd', 'annualFeeUsd'])
+        );
+      allow delete: if isValidId(clinicId) && isSuperAdmin();
     }
 
-    // Doctors Collection (active catalog readable by signed-in customers & admins; admin-only write)
+    // Doctors Collection (active catalog readable by customers & admins; admin-only write)
     match /doctors/{doctorId} {
       allow get: if isValidId(doctorId) && (existing().active == true || isAdmin());
       allow list: if isAdmin() || existing().active == true;
@@ -474,7 +552,7 @@ service cloud.firestore {
       }
     }
 
-    // Appointments Collection (Strict PII Isolation: owning customer or verified admins)
+    // Appointments Collection (Strict PII Isolation: owning customer or verified admins; blocks bookings for clinics on_hold)
     match /appointments/{appointmentId} {
       allow get: if isValidId(appointmentId) && (isAdmin() || (isSignedIn() && existing().customerUid == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && existing().customerUid == request.auth.uid);
@@ -487,6 +565,10 @@ service cloud.firestore {
         && (isAdmin() || (incoming().ownerId == request.auth.uid && incoming().customerUid == request.auth.uid))
         && existsAfter(/databases/$(database)/documents/doctors/$(incoming().doctorId))
         && existsAfter(/databases/$(database)/documents/clinics/$(incoming().clinicId))
+        && (
+          !('subscriptionStatus' in getAfter(/databases/$(database)/documents/clinics/$(incoming().clinicId)).data) ||
+          getAfter(/databases/$(database)/documents/clinics/$(incoming().clinicId)).data.subscriptionStatus != 'on_hold'
+        )
         && existsAfter(/databases/$(database)/documents/patients/$(incoming().patientId))
         && existsAfter(/databases/$(database)/documents/bookedSlots/$(incoming().slotKey));
       allow update: if isValidId(appointmentId)

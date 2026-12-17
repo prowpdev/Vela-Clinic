@@ -4,6 +4,8 @@ import {
   CalendarClock,
   Check,
   Clock,
+  ImagePlus,
+  PauseCircle,
   Plus,
   Search,
   UserPlus,
@@ -25,6 +27,7 @@ import {
   type Clinic,
   type Doctor,
   type ScheduleBlock,
+  type SubscriptionPlan,
   type Weekday,
 } from '../types/clinic';
 import {
@@ -33,6 +36,15 @@ import {
   formatIsoDate,
   generateUpcomingDates,
 } from '../utils/schedule';
+import {
+  compressImageFile,
+  evaluateClinicSubscription,
+  isSafeImageUrl,
+} from '../utils/subscription';
+import {
+  ClinicLocationPicker,
+  type ClinicLocationSelection,
+} from './ClinicGoogleMap';
 
 interface DoctorSchedulesViewProps {
   uid: string | null;
@@ -60,7 +72,7 @@ export function DoctorSchedulesView({
   const [clinicFilter, setClinicFilter] = useState('');
   const [selectedDoctorId, setSelectedDoctorId] = useState('');
 
-  // Editable schedule state for selected doctor
+  // Editable schedule + profile image state for selected doctor
   const [editDays, setEditDays] = useState<Weekday[]>([]);
   const [editStart, setEditStart] = useState('09:00');
   const [editEnd, setEditEnd] = useState('17:00');
@@ -68,8 +80,12 @@ export function DoctorSchedulesView({
   const [editBreakEnd, setEditBreakEnd] = useState('13:00');
   const [editDuration, setEditDuration] = useState(30);
   const [editActive, setEditActive] = useState(true);
+  const [editProfilePictureUrl, setEditProfilePictureUrl] = useState('');
+  const [editRoom, setEditRoom] = useState('');
+  const [editBio, setEditBio] = useState('');
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [scheduleSavedMsg, setScheduleSavedMsg] = useState('');
+  const [mediaErrorMsg, setMediaErrorMsg] = useState('');
 
   // Daily slot inspector state
   const upcomingDates = useMemo(() => generateUpcomingDates(14), []);
@@ -80,6 +96,7 @@ export function DoctorSchedulesView({
   // Add Doctor Modal state
   const [showAddDoctor, setShowAddDoctor] = useState(false);
   const [newDocName, setNewDocName] = useState('');
+  const [newDocProfilePic, setNewDocProfilePic] = useState('');
   const [newDocDirection, setNewDocDirection] = useState('');
   const [newDocSpecialty, setNewDocSpecialty] = useState('');
   const [newDocServices, setNewDocServices] = useState('');
@@ -91,10 +108,20 @@ export function DoctorSchedulesView({
   // Add Clinic Modal state
   const [showAddClinic, setShowAddClinic] = useState(false);
   const [newClinicName, setNewClinicName] = useState('');
-  const [newClinicAddress, setNewClinicAddress] = useState('');
-  const [newClinicCity, setNewClinicCity] = useState('');
+  const [newClinicLocation, setNewClinicLocation] = useState<ClinicLocationSelection>({
+    address: '',
+    city: '',
+    locationLabel: '',
+    placeId: '',
+    latitude: undefined,
+    longitude: undefined,
+    hasCoordinates: false,
+  });
   const [newClinicPhone, setNewClinicPhone] = useState('');
   const [newClinicHours, setNewClinicHours] = useState('Mon–Fri · 08:30–18:00');
+  const [newClinicCoverUrl, setNewClinicCoverUrl] = useState('');
+  const [newClinicPhotoUrl, setNewClinicPhotoUrl] = useState('');
+  const [newClinicPlan, setNewClinicPlan] = useState<SubscriptionPlan>('monthly');
   const [creatingClinic, setCreatingClinic] = useState(false);
 
   const directions = useMemo(
@@ -130,6 +157,11 @@ export function DoctorSchedulesView({
     [doctors, filteredDoctors, selectedDoctorId],
   );
 
+  const selectedDoctorClinic = useMemo(
+    () => clinics.find((c) => c.id === selectedDoctor?.clinicId),
+    [clinics, selectedDoctor],
+  );
+
   useEffect(() => {
     if (selectedDoctor) {
       setEditDays(selectedDoctor.workingDays);
@@ -139,7 +171,11 @@ export function DoctorSchedulesView({
       setEditBreakEnd(selectedDoctor.breakEnd || '');
       setEditDuration(selectedDoctor.slotDurationMinutes || 30);
       setEditActive(selectedDoctor.active);
+      setEditProfilePictureUrl(selectedDoctor.profilePictureUrl || '');
+      setEditRoom(selectedDoctor.room || '');
+      setEditBio(selectedDoctor.bio || '');
       setScheduleSavedMsg('');
+      setMediaErrorMsg('');
     }
   }, [selectedDoctor]);
 
@@ -172,6 +208,22 @@ export function DoctorSchedulesView({
     );
   };
 
+  const handleUploadImage = async (
+    file: File | undefined,
+    setter: (val: string) => void,
+    maxW = 720,
+    maxH = 720,
+  ) => {
+    if (!file) return;
+    setMediaErrorMsg('');
+    try {
+      const encoded = await compressImageFile(file, maxW, maxH);
+      setter(encoded);
+    } catch (err) {
+      setMediaErrorMsg(err instanceof Error ? err.message : 'Unable to process image.');
+    }
+  };
+
   const handleSaveSchedule = async () => {
     if (!uid || !selectedDoctor) return;
     setSavingSchedule(true);
@@ -185,8 +237,11 @@ export function DoctorSchedulesView({
         breakEnd: editBreakEnd,
         slotDurationMinutes: editDuration,
         active: editActive,
+        profilePictureUrl: editProfilePictureUrl,
+        room: editRoom,
+        bio: editBio,
       });
-      setScheduleSavedMsg('Schedule updated');
+      setScheduleSavedMsg('Profile & schedule updated');
       window.setTimeout(() => setScheduleSavedMsg(''), 2500);
     } finally {
       setSavingSchedule(false);
@@ -215,20 +270,43 @@ export function DoctorSchedulesView({
   const handleCreateClinic = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!uid) return onRequireSignIn();
-    if (newClinicName.trim().length < 2 || newClinicAddress.trim().length < 4) return;
+    if (
+      newClinicName.trim().length < 2 ||
+      newClinicLocation.address.trim().length < 4
+    ) {
+      return;
+    }
     setCreatingClinic(true);
     try {
       await createClinic(uid, {
         name: newClinicName,
-        address: newClinicAddress,
-        city: newClinicCity || 'Metro',
+        address: newClinicLocation.address,
+        city: newClinicLocation.city || 'Metro',
+        locationLabel: newClinicLocation.locationLabel,
+        placeId: newClinicLocation.placeId,
+        latitude: newClinicLocation.latitude,
+        longitude: newClinicLocation.longitude,
+        hasCoordinates: newClinicLocation.hasCoordinates,
         phone: newClinicPhone || '+1 (555) 010-0000',
         hours: newClinicHours,
+        coverPhotoUrl: newClinicCoverUrl,
+        clinicPhotoUrl: newClinicPhotoUrl,
+        subscriptionPlan: newClinicPlan,
       });
       setNewClinicName('');
-      setNewClinicAddress('');
-      setNewClinicCity('');
+      setNewClinicLocation({
+        address: '',
+        city: '',
+        locationLabel: '',
+        placeId: '',
+        latitude: undefined,
+        longitude: undefined,
+        hasCoordinates: false,
+      });
       setNewClinicPhone('');
+      setNewClinicCoverUrl('');
+      setNewClinicPhotoUrl('');
+      setNewClinicPlan('monthly');
       setShowAddClinic(false);
     } finally {
       setCreatingClinic(false);
@@ -250,6 +328,7 @@ export function DoctorSchedulesView({
         .filter(Boolean);
       const id = await createDoctor(uid, targetClinic, {
         fullName: newDocName,
+        profilePictureUrl: newDocProfilePic,
         direction: newDocDirection,
         specialtyTitle: newDocSpecialty || newDocDirection.toLowerCase(),
         services: servicesArr.length > 0 ? servicesArr : [`${newDocDirection} Consultation`],
@@ -264,6 +343,7 @@ export function DoctorSchedulesView({
       });
       setSelectedDoctorId(id);
       setNewDocName('');
+      setNewDocProfilePic('');
       setNewDocDirection('');
       setNewDocSpecialty('');
       setNewDocServices('');
@@ -274,16 +354,17 @@ export function DoctorSchedulesView({
     }
   };
 
+  const selectedClinicEval = evaluateClinicSubscription(selectedDoctorClinic);
+
   return (
     <section className="py-6 sm:py-8">
-      {/* Header & Controls */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0B1F51] tracking-tight">
             Doctor Schedules
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Configure weekly shift hours, slot durations, and inspect or block daily appointment slots.
+            Manage doctor profile pictures, weekly shifts, slot steps, and register clinic branches with Google Maps coordinates.
           </p>
         </div>
 
@@ -381,13 +462,26 @@ export function DoctorSchedulesView({
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="font-display text-sm sm:text-base font-semibold text-[#0B1F51] truncate">
-                        {docItem.fullName}
-                      </p>
-                      <p className="text-xs text-slate-600 mt-0.5 truncate">
-                        {docItem.direction} · {docItem.clinicName} · {docItem.room}
-                      </p>
+                    <div className="flex items-center gap-3 min-w-0">
+                      {isSafeImageUrl(docItem.profilePictureUrl) ? (
+                        <img
+                          src={docItem.profilePictureUrl}
+                          alt={docItem.fullName}
+                          className="w-10 h-10 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-xl bg-[#EAF3FF] text-[#0B1F51] flex items-center justify-center font-display font-bold text-xs shrink-0">
+                          {docItem.fullName.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <p className="font-display text-sm sm:text-base font-semibold text-[#0B1F51] truncate">
+                          {docItem.fullName}
+                        </p>
+                        <p className="text-xs text-slate-600 mt-0.5 truncate">
+                          {docItem.direction} · {docItem.clinicName} · {docItem.room}
+                        </p>
+                      </div>
                     </div>
                     <span
                       className={`text-xs font-medium shrink-0 ${
@@ -409,24 +503,45 @@ export function DoctorSchedulesView({
             })}
           </div>
 
-          {/* Selected Doctor Schedule Editor & Daily Slot Matrix */}
+          {/* Selected Doctor Schedule & Profile Editor */}
           {selectedDoctor && (
             <div className="lg:col-span-7 space-y-6">
-              {/* Weekly Shift Card */}
               <div className="rounded-[24px] border border-slate-200 bg-white p-5 sm:p-7">
+                {selectedDoctorClinic && !selectedClinicEval.canAcceptBookings && (
+                  <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 flex items-center gap-2">
+                    <PauseCircle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>
+                      <strong>{selectedDoctorClinic.name}</strong> is on hold until its subscription is settled. Patient bookings are paused.
+                    </span>
+                  </div>
+                )}
+
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-5 border-b border-slate-100">
-                  <div>
-                    <p className="text-xs font-medium text-slate-500">
-                      {selectedDoctor.direction} · {selectedDoctor.clinicName} · {selectedDoctor.room}
-                    </p>
-                    <h2 className="font-display text-xl font-bold text-[#0B1F51] mt-1">
-                      {selectedDoctor.fullName}
-                    </h2>
-                    {selectedDoctor.bio && (
-                      <p className="text-xs sm:text-sm text-slate-600 mt-1.5 leading-relaxed">
-                        {selectedDoctor.bio}
-                      </p>
+                  <div className="flex items-start gap-3.5 min-w-0">
+                    {isSafeImageUrl(editProfilePictureUrl) ? (
+                      <img
+                        src={editProfilePictureUrl}
+                        alt={selectedDoctor.fullName}
+                        className="w-16 h-16 rounded-2xl object-cover border border-slate-200 shrink-0 bg-[#EAF3FF]"
+                      />
+                    ) : (
+                      <div className="w-16 h-16 rounded-2xl bg-[#EAF3FF] text-[#0B1F51] flex items-center justify-center font-display font-bold text-lg shrink-0">
+                        {selectedDoctor.fullName.slice(0, 2).toUpperCase()}
+                      </div>
                     )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-500">
+                        {selectedDoctor.direction} · {selectedDoctor.clinicName} · {selectedDoctor.room}
+                      </p>
+                      <h2 className="font-display text-xl font-bold text-[#0B1F51] mt-0.5 truncate">
+                        {selectedDoctor.fullName}
+                      </h2>
+                      {selectedDoctor.bio && (
+                        <p className="text-xs sm:text-sm text-slate-600 mt-1 leading-relaxed">
+                          {selectedDoctor.bio}
+                        </p>
+                      )}
+                    </div>
                   </div>
                   <button
                     type="button"
@@ -435,6 +550,68 @@ export function DoctorSchedulesView({
                   >
                     Book With Doctor
                   </button>
+                </div>
+
+                {/* Doctor Profile Picture & Room Editor */}
+                <div className="mt-5 grid grid-cols-1 sm:grid-cols-12 gap-3 pb-5 border-b border-slate-100">
+                  <div className="sm:col-span-8">
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Doctor Profile Picture URL or Upload
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={editProfilePictureUrl}
+                        onChange={(e) => setEditProfilePictureUrl(e.target.value)}
+                        placeholder="https://... or upload an image"
+                        className="w-full rounded-xl bg-[#F7F9FC] border border-slate-200 px-3 py-2 text-xs sm:text-sm text-[#0B1F51]"
+                      />
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#EAF3FF] text-[#0B1F51] text-xs font-semibold cursor-pointer hover:bg-[#C5DFFF] shrink-0">
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>Upload</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) =>
+                            handleUploadImage(
+                              e.target.files?.[0],
+                              setEditProfilePictureUrl,
+                              700,
+                              700,
+                            )
+                          }
+                        />
+                      </label>
+                    </div>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Suite / Room
+                    </label>
+                    <input
+                      type="text"
+                      value={editRoom}
+                      onChange={(e) => setEditRoom(e.target.value)}
+                      maxLength={40}
+                      className="w-full rounded-xl bg-[#F7F9FC] border border-slate-200 px-3 py-2 text-xs sm:text-sm text-[#0B1F51]"
+                    />
+                  </div>
+                  <div className="sm:col-span-12">
+                    <label className="block text-xs font-medium text-slate-600 mb-1">
+                      Physician Bio
+                    </label>
+                    <input
+                      type="text"
+                      value={editBio}
+                      onChange={(e) => setEditBio(e.target.value)}
+                      maxLength={500}
+                      className="w-full rounded-xl bg-[#F7F9FC] border border-slate-200 px-3 py-2 text-xs sm:text-sm text-[#0B1F51]"
+                    />
+                  </div>
+                  {mediaErrorMsg && (
+                    <p className="sm:col-span-12 text-xs text-red-700">{mediaErrorMsg}</p>
+                  )}
                 </div>
 
                 {/* Working Days Toggle */}
@@ -551,13 +728,13 @@ export function DoctorSchedulesView({
                       onClick={handleSaveSchedule}
                       className="px-5 py-2.5 rounded-full bg-[#0B1F51] text-white text-xs sm:text-sm font-semibold hover:bg-[#132d6e] disabled:opacity-60 transition-colors whitespace-nowrap"
                     >
-                      {savingSchedule ? 'Saving...' : 'Save Weekly Schedule'}
+                      {savingSchedule ? 'Saving...' : 'Save Profile & Schedule'}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Daily Slot Matrix & Time-Off Controls */}
+              {/* Daily Slot Matrix */}
               <div className="rounded-[24px] border border-slate-200 bg-[#F7F9FC] p-5 sm:p-7">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                   <div>
@@ -709,10 +886,10 @@ export function DoctorSchedulesView({
       {/* Add Clinic Modal */}
       {showAddClinic && (
         <div className="fixed inset-0 z-50 bg-[#0B1F51]/40 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <div className="bg-white rounded-[24px] max-w-md w-full p-6 shadow-2xl border border-slate-200">
+          <div className="bg-white rounded-[24px] max-w-xl w-full p-6 shadow-2xl border border-slate-200 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-display text-lg font-bold text-[#0B1F51]">
-                Add Clinic Branch
+                Register New Clinic Branch
               </h3>
               <button
                 type="button"
@@ -724,40 +901,63 @@ export function DoctorSchedulesView({
               </button>
             </div>
             <form onSubmit={handleCreateClinic} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Clinic Name
+                  </label>
+                  <input
+                    required
+                    value={newClinicName}
+                    onChange={(e) => setNewClinicName(e.target.value)}
+                    placeholder="Westside Specialty Wing"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm text-[#0B1F51]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Location Label / District
+                  </label>
+                  <input
+                    value={newClinicLocation.locationLabel}
+                    onChange={(e) =>
+                      setNewClinicLocation((prev) => ({
+                        ...prev,
+                        locationLabel: e.target.value,
+                      }))
+                    }
+                    placeholder="Downtown Medical District"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm text-[#0B1F51]"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Clinic Name
+                  Google Maps Address & Pin Location
                 </label>
-                <input
-                  required
-                  value={newClinicName}
-                  onChange={(e) => setNewClinicName(e.target.value)}
-                  placeholder="Westside Specialty Wing"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
+                <ClinicLocationPicker
+                  value={newClinicLocation}
+                  onChange={setNewClinicLocation}
+                  heightClassName="h-[190px]"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Street Address
-                </label>
-                <input
-                  required
-                  value={newClinicAddress}
-                  onChange={(e) => setNewClinicAddress(e.target.value)}
-                  placeholder="220 Medical Plaza Blvd"
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
                     City
                   </label>
                   <input
-                    value={newClinicCity}
-                    onChange={(e) => setNewClinicCity(e.target.value)}
+                    value={newClinicLocation.city}
+                    onChange={(e) =>
+                      setNewClinicLocation((prev) => ({
+                        ...prev,
+                        city: e.target.value,
+                      }))
+                    }
                     placeholder="Kyiv"
-                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm text-[#0B1F51]"
                   />
                 </div>
                 <div>
@@ -768,10 +968,26 @@ export function DoctorSchedulesView({
                     value={newClinicPhone}
                     onChange={(e) => setNewClinicPhone(e.target.value)}
                     placeholder="+1 555 210 9900"
-                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
+                    className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm text-[#0B1F51]"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Billing Plan
+                  </label>
+                  <select
+                    value={newClinicPlan}
+                    onChange={(e) =>
+                      setNewClinicPlan(e.target.value as SubscriptionPlan)
+                    }
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm text-[#0B1F51]"
+                  >
+                    <option value="monthly">Monthly ($79/mo)</option>
+                    <option value="annual">Annual ($790/yr)</option>
+                  </select>
+                </div>
               </div>
+
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
                   Operating Hours
@@ -779,9 +995,71 @@ export function DoctorSchedulesView({
                 <input
                   value={newClinicHours}
                   onChange={(e) => setNewClinicHours(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
+                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-sm text-[#0B1F51]"
                 />
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Cover Photo URL or Upload
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={newClinicCoverUrl}
+                      onChange={(e) => setNewClinicCoverUrl(e.target.value)}
+                      placeholder="https://... or upload"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-[#0B1F51]"
+                    />
+                    <label className="px-2.5 py-2 rounded-xl bg-[#EAF3FF] text-[#0B1F51] text-xs font-semibold cursor-pointer shrink-0">
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) =>
+                          handleUploadImage(
+                            e.target.files?.[0],
+                            setNewClinicCoverUrl,
+                            960,
+                            420,
+                          )
+                        }
+                      />
+                    </label>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Clinic Picture URL or Upload
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={newClinicPhotoUrl}
+                      onChange={(e) => setNewClinicPhotoUrl(e.target.value)}
+                      placeholder="https://... or upload"
+                      className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-[#0B1F51]"
+                    />
+                    <label className="px-2.5 py-2 rounded-xl bg-[#EAF3FF] text-[#0B1F51] text-xs font-semibold cursor-pointer shrink-0">
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) =>
+                          handleUploadImage(
+                            e.target.files?.[0],
+                            setNewClinicPhotoUrl,
+                            640,
+                            480,
+                          )
+                        }
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+
               <div className="pt-2 flex justify-end gap-2.5">
                 <button
                   type="button"
@@ -837,6 +1115,36 @@ export function DoctorSchedulesView({
                     placeholder="Dr. Julian Mercer"
                     className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-sm text-[#0B1F51]"
                   />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    Doctor Profile Picture URL or Upload
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={newDocProfilePic}
+                      onChange={(e) => setNewDocProfilePic(e.target.value)}
+                      placeholder="https://... or upload portrait image"
+                      className="w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs text-[#0B1F51]"
+                    />
+                    <label className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#EAF3FF] text-[#0B1F51] text-xs font-semibold cursor-pointer shrink-0">
+                      <ImagePlus className="w-3.5 h-3.5" />
+                      <span>Upload</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) =>
+                          handleUploadImage(
+                            e.target.files?.[0],
+                            setNewDocProfilePic,
+                            700,
+                            700,
+                          )
+                        }
+                      />
+                    </label>
+                  </div>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>

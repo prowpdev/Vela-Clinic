@@ -22,7 +22,14 @@ export const BLOOD_TYPES = [
 ] as const;
 export type BloodType = (typeof BLOOD_TYPES)[number];
 
-export type UserRole = 'customer' | 'admin';
+export type UserRole = 'customer' | 'admin' | 'super_admin';
+export type AdminRole = 'admin' | 'super_admin';
+
+export type SubscriptionPlan = 'monthly' | 'annual';
+export type SubscriptionStatus = 'active' | 'past_due' | 'on_hold';
+
+export const DEFAULT_MONTHLY_FEE_USD = 79;
+export const DEFAULT_ANNUAL_FEE_USD = 790;
 
 export type AppointmentStatus =
   | 'scheduled'
@@ -44,6 +51,10 @@ export const FIELD_LIMITS = {
   serviceMax: 140,
   addressMax: 240,
   cityMax: 80,
+  locationLabelMax: 140,
+  placeIdMax: 200,
+  imageUrlMax: 80000,
+  holdReasonMax: 240,
   phoneMax: 40,
   hoursMax: 100,
   roomMax: 40,
@@ -76,6 +87,7 @@ export interface AdminToken {
   id: string;
   tokenCode: string;
   label: string;
+  tokenRole?: AdminRole;
   active: boolean;
   inUse: boolean;
   usedByUid: string;
@@ -89,6 +101,8 @@ export interface AdminRecord {
   email: string;
   displayName: string;
   tokenId: string;
+  role?: AdminRole;
+  assignedClinicId?: string;
   createdAt?: Timestamp;
 }
 
@@ -99,8 +113,26 @@ export interface Clinic {
   name: string;
   address: string;
   city: string;
+  locationLabel?: string;
+  placeId?: string;
+  latitude?: number;
+  longitude?: number;
+  hasCoordinates?: boolean;
   phone: string;
   hours: string;
+  coverPhotoUrl?: string;
+  clinicPhotoUrl?: string;
+  subscriptionPlan?: SubscriptionPlan;
+  subscriptionStatus?: SubscriptionStatus;
+  billingCycleAnchor?: string;
+  nextBillingDate?: string;
+  paymentFailedAt?: string;
+  gracePeriodEndsAt?: string;
+  lastPaymentDate?: string;
+  lastPaymentStatus?: 'paid' | 'failed';
+  monthlyFeeUsd?: number;
+  annualFeeUsd?: number;
+  holdReason?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
 }
@@ -109,6 +141,7 @@ export interface Doctor {
   id: string;
   ownerId: string;
   fullName: string;
+  profilePictureUrl?: string;
   direction: string;
   specialtyTitle: string;
   services: string[];
@@ -216,4 +249,10 @@ export interface Appointment {
 }
 
 export type CustomerView = 'book' | 'my-bookings' | 'my-profile';
-export type AdminView = 'appointments' | 'schedules' | 'patients' | 'tokens' | 'book';
+export type AdminView =
+  | 'appointments'
+  | 'schedules'
+  | 'clinics'
+  | 'patients'
+  | 'tokens'
+  | 'book';

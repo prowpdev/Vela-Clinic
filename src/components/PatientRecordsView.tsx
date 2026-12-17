@@ -2,17 +2,22 @@ import {
   AlertTriangle,
   CalendarPlus,
   Check,
+  CheckCircle2,
+  Download,
   FileText,
+  FileUp,
   Pencil,
   Plus,
   Search,
+  Upload,
   UserPlus,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   addPatientVisit,
   createPatient,
+  importPatientsBatch,
   loadPatientVisits,
   updatePatient,
 } from '../services/clinicService';
@@ -27,6 +32,14 @@ import {
   type Patient,
   type PatientVisit,
 } from '../types/clinic';
+import {
+  buildPatientCsvTemplate,
+  buildPatientsCsv,
+  buildPatientsJson,
+  downloadTextFile,
+  parsePatientImportFile,
+  type PatientImportRow,
+} from '../utils/patientIO';
 import { formatIsoDate } from '../utils/schedule';
 
 interface PatientRecordsViewProps {
@@ -103,6 +116,16 @@ export function PatientRecordsView({
   const [visitPrescription, setVisitPrescription] = useState('');
   const [visitFollowUp, setVisitFollowUp] = useState('');
   const [savingVisit, setSavingVisit] = useState(false);
+
+  // Import / Export state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [importFileName, setImportFileName] = useState('');
+  const [importRows, setImportRows] = useState<PatientImportRow[]>([]);
+  const [importParseError, setImportParseError] = useState('');
+  const [duplicateMode, setDuplicateMode] = useState<'skip' | 'update'>('skip');
+  const [importing, setImporting] = useState(false);
+  const [importResultSummary, setImportResultSummary] = useState('');
 
   useEffect(() => {
     if (initialSelectedPatientId) {
@@ -256,10 +279,108 @@ export function PatientRecordsView({
     return counts;
   }, [appointments]);
 
+  const validImportRows = useMemo(
+    () => importRows.filter((r) => r.valid),
+    [importRows],
+  );
+  const invalidImportRows = useMemo(
+    () => importRows.filter((r) => !r.valid),
+    [importRows],
+  );
+
+  const handleExportCsv = () => {
+    if (filteredPatients.length === 0) return;
+    const today = formatIsoDate(new Date());
+    downloadTextFile(
+      buildPatientsCsv(filteredPatients),
+      `vela-clinic-patients-${today}.csv`,
+      'text/csv;charset=utf-8;',
+    );
+  };
+
+  const handleExportJson = () => {
+    if (filteredPatients.length === 0) return;
+    const today = formatIsoDate(new Date());
+    downloadTextFile(
+      buildPatientsJson(filteredPatients),
+      `vela-clinic-patients-${today}.json`,
+      'application/json;charset=utf-8;',
+    );
+  };
+
+  const handleDownloadTemplate = () => {
+    downloadTextFile(
+      buildPatientCsvTemplate(),
+      'vela-clinic-patient-import-template.csv',
+      'text/csv;charset=utf-8;',
+    );
+  };
+
+  const resetImportModal = () => {
+    setShowImportModal(false);
+    setImportFileName('');
+    setImportRows([]);
+    setImportParseError('');
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const handleImportFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportFileName(file.name);
+    setImportParseError('');
+    setImportRows([]);
+    try {
+      const content = await file.text();
+      const parsed = parsePatientImportFile(file.name, content);
+      if (parsed.length === 0) {
+        setImportParseError('No patient records were found in the selected file.');
+        return;
+      }
+      setImportRows(parsed);
+    } catch (err) {
+      setImportParseError(
+        err instanceof Error ? err.message : 'Unable to parse the selected file.',
+      );
+    }
+  };
+
+  const handleConfirmImport = async () => {
+    if (!uid) {
+      onRequireSignIn();
+      return;
+    }
+    if (validImportRows.length === 0) return;
+    setImporting(true);
+    setImportParseError('');
+    try {
+      const result = await importPatientsBatch(
+        uid,
+        validImportRows,
+        patients,
+        duplicateMode,
+      );
+      setImportResultSummary(
+        `Import complete: ${result.created} created, ${result.updated} updated, ${result.skipped} skipped.`,
+      );
+      resetImportModal();
+    } catch (err) {
+      setImportParseError(
+        err instanceof Error ? err.message : 'Failed to import patient records.',
+      );
+    } finally {
+      setImporting(false);
+    }
+  };
+
   return (
     <section className="py-6 sm:py-8">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 mb-6">
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#0B1F51] tracking-tight">
             Patient Records
@@ -268,15 +389,60 @@ export function PatientRecordsView({
             Electronic health directory with allergies, chronic baselines, and chronological visit notes.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => (uid ? setShowNewPatient(true) : onRequireSignIn())}
-          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-[#0B1F51] text-white text-xs sm:text-sm font-semibold hover:bg-[#132d6e] transition-colors whitespace-nowrap self-start sm:self-auto"
-        >
-          <UserPlus className="w-4 h-4" />
-          <span>Register Patient</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={filteredPatients.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-full bg-white border border-slate-200 text-[#0B1F51] text-xs sm:text-sm font-semibold hover:bg-[#F7F9FC] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportJson}
+            disabled={filteredPatients.length === 0}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-full bg-white border border-slate-200 text-[#0B1F51] text-xs sm:text-sm font-semibold hover:bg-[#F7F9FC] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            <span>Export JSON</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => (uid ? setShowImportModal(true) : onRequireSignIn())}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 min-h-[42px] rounded-full bg-[#C5DFFF] text-[#0B1F51] text-xs sm:text-sm font-semibold hover:bg-[#b5d4fb] transition-colors whitespace-nowrap"
+          >
+            <Upload className="w-4 h-4" />
+            <span>Import</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => (uid ? setShowNewPatient(true) : onRequireSignIn())}
+            className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[42px] rounded-full bg-[#0B1F51] text-white text-xs sm:text-sm font-semibold hover:bg-[#132d6e] transition-colors whitespace-nowrap"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>Register Patient</span>
+          </button>
+        </div>
       </div>
+
+      {importResultSummary && (
+        <div className="mb-5 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-4 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-sm font-medium text-emerald-900">
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span className="tabular-nums">{importResultSummary}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setImportResultSummary('')}
+            aria-label="Dismiss import notice"
+            className="p-1.5 rounded-lg text-emerald-800 hover:bg-emerald-100 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Search & Blood Type Filter */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-6">
@@ -1015,6 +1181,226 @@ export function PatientRecordsView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Import Patient Records Modal */}
+      {showImportModal && (
+        <div className="fixed inset-0 z-50 bg-[#0B1F51]/35 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-3xl rounded-[24px] bg-white border border-slate-200 shadow-2xl p-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-4 mb-5">
+              <div>
+                <h3 className="font-display text-lg font-semibold text-[#0B1F51]">
+                  Import Patient Records
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Upload a CSV or JSON file to batch-create or update patient charts. Required columns: fullName and phone.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={resetImportModal}
+                aria-label="Close import modal"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-[#0B1F51] hover:bg-slate-100 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">
+              <div className="rounded-2xl border border-dashed border-slate-300 bg-[#F7F9FC] p-4 flex flex-col justify-between gap-3">
+                <div>
+                  <label
+                    htmlFor="patient-import-file"
+                    className="block text-xs font-semibold text-[#0B1F51] mb-1.5"
+                  >
+                    Select CSV or JSON File
+                  </label>
+                  <input
+                    ref={fileInputRef}
+                    id="patient-import-file"
+                    type="file"
+                    accept=".csv,.json,text/csv,application/json"
+                    onChange={handleImportFileChange}
+                    className="sr-only"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] rounded-xl bg-white border border-slate-200 text-xs font-semibold text-[#0B1F51] hover:border-[#0B1F51] transition-colors"
+                  >
+                    <FileUp className="w-4 h-4" />
+                    <span className="truncate">
+                      {importFileName || 'Choose .csv or .json file'}
+                    </span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-slate-500">
+                    Need the expected column layout?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleDownloadTemplate}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B1F51] hover:underline whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download CSV Template</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-[#F7F9FC] p-4 flex flex-col justify-between gap-3">
+                <div>
+                  <label
+                    htmlFor="duplicate-mrn-mode"
+                    className="block text-xs font-semibold text-[#0B1F51] mb-1.5"
+                  >
+                    Duplicate MRN Handling
+                  </label>
+                  <select
+                    id="duplicate-mrn-mode"
+                    value={duplicateMode}
+                    onChange={(e) =>
+                      setDuplicateMode(e.target.value as 'skip' | 'update')
+                    }
+                    className="w-full rounded-xl bg-white border border-slate-200 px-3 py-2.5 min-h-[44px] text-xs font-medium text-[#0B1F51] focus:border-[#0B1F51] focus:outline-none"
+                  >
+                    <option value="skip">
+                      Skip records whose MRN already exists
+                    </option>
+                    <option value="update">
+                      Update existing charts when MRN matches
+                    </option>
+                  </select>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Rows without an MRN receive an automatically generated MRN-XXXXX identifier.
+                </p>
+              </div>
+            </div>
+
+            {importParseError && (
+              <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 flex items-start gap-2.5 text-xs text-red-800">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <span>{importParseError}</span>
+              </div>
+            )}
+
+            {importRows.length > 0 && (
+              <div className="space-y-3 mb-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-4 tabular-nums">
+                    <span className="font-semibold text-[#0B1F51]">
+                      Parsed Rows: {importRows.length}
+                    </span>
+                    <span className="font-semibold text-emerald-700">
+                      Valid: {validImportRows.length}
+                    </span>
+                    {invalidImportRows.length > 0 && (
+                      <span className="font-semibold text-red-700">
+                        Invalid: {invalidImportRows.length}
+                      </span>
+                    )}
+                  </div>
+                  {invalidImportRows.length > 0 && (
+                    <span className="text-[11px] text-slate-500">
+                      Invalid rows are excluded from import.
+                    </span>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-slate-200 overflow-hidden">
+                  <div className="max-h-64 overflow-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-[#F7F9FC] text-slate-600 sticky top-0 border-b border-slate-200">
+                        <tr>
+                          <th className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                            Row
+                          </th>
+                          <th className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                            MRN
+                          </th>
+                          <th className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                            Full Name
+                          </th>
+                          <th className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                            Telephone
+                          </th>
+                          <th className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                            Blood
+                          </th>
+                          <th className="py-2.5 px-3 font-semibold whitespace-nowrap">
+                            Status
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {importRows.map((row) => (
+                          <tr
+                            key={`${row.rowNumber}-${row.mrn}`}
+                            className={row.valid ? 'bg-white' : 'bg-red-50/50'}
+                          >
+                            <td className="py-2 px-3 tabular-nums text-slate-500">
+                              {row.rowNumber}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-[11px] text-[#0B1F51] whitespace-nowrap">
+                              {row.mrn}
+                            </td>
+                            <td className="py-2 px-3 font-medium text-[#0B1F51]">
+                              {row.fullName || '—'}
+                            </td>
+                            <td className="py-2 px-3 tabular-nums text-slate-700 whitespace-nowrap">
+                              {row.phone || '—'}
+                            </td>
+                            <td className="py-2 px-3 text-slate-700 whitespace-nowrap">
+                              {row.bloodType}
+                            </td>
+                            <td className="py-2 px-3">
+                              {row.valid ? (
+                                <span className="inline-flex items-center gap-1 text-emerald-700 font-medium whitespace-nowrap">
+                                  <Check className="w-3.5 h-3.5" />
+                                  Ready
+                                </span>
+                              ) : (
+                                <span className="text-red-700 font-medium">
+                                  {row.error}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 flex flex-wrap items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={resetImportModal}
+                disabled={importing}
+                className="px-4 py-2.5 min-h-[42px] rounded-full bg-[#C5DFFF] text-[#0B1F51] text-xs font-semibold hover:bg-[#b5d4fb] transition-colors whitespace-nowrap"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmImport}
+                disabled={importing || validImportRows.length === 0}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 min-h-[42px] rounded-full bg-[#0B1F51] text-white text-xs font-semibold hover:bg-[#132d6e] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap tabular-nums"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>
+                  {importing
+                    ? 'Importing...'
+                    : `Import ${validImportRows.length} Record${validImportRows.length === 1 ? '' : 's'}`}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       )}
